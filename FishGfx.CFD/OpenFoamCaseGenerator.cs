@@ -16,7 +16,7 @@ public static class OpenFoamCaseGenerator
 {
 	public const string TemplateVersion = "openfoam14-steady-compressible-8";
 	public const string TransientTemplateVersion = "openfoam14-transient-engine-32";
-	public const int PostProcessingVersion = 9;
+	public const int PostProcessingVersion = 10;
 
 	public static string TemplateVersionFor(CfdAnalysisMode mode) => mode switch
 	{

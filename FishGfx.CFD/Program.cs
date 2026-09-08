@@ -528,13 +528,10 @@ internal static class Program
 
 	private static async Task<int> Run(string casePath)
 	{
-		CfdCaseDocument previous = CfdCaseStore.Load(Path.GetFullPath(casePath));
 		(CfdCaseDocument document, LoadedGasPackage package, _, string work) = await PrepareCore(casePath);
 		if (document.AnalysisMode == CfdAnalysisMode.EngineTransient)
-			return await RunTransient(casePath, previous, document, package, work);
-		if (previous.Results.Steady != null
-			&& string.Equals(previous.MeshHash, document.MeshHash, StringComparison.Ordinal)
-			&& string.Equals(previous.SolveHash, document.SolveHash, StringComparison.Ordinal))
+			return await RunTransient(casePath, document, package, work);
+		if (CfdResultCache.TryReadSteady(document, () =>
 		{
 			GasPathManifest cachedPath = package.Manifest.Paths.Single(
 				item => item.Id == document.SelectedGasPathId);
@@ -544,20 +541,24 @@ internal static class Program
 			CfdResultSummary cachedMetrics = CfdMetrics.Calculate(
 				verified.Boundaries,
 				document.Solver.Fluid,
-				previous.Results.Steady.Status);
-			CfdResultSummary enriched = previous.Results.Steady with
+				document.Results.Steady!.Status);
+			return document.Results.Steady with
 			{
-				Iterations = Math.Max(previous.Results.Steady.Iterations, ReadIterationCount(Path.Combine(work, "results", "run.log"))),
+				Iterations = Math.Max(document.Results.Steady.Iterations, ReadIterationCount(Path.Combine(work, "results", "run.log"))),
 				DensityConsistencyMaximumRelativeError = cachedMetrics.DensityConsistencyMaximumRelativeError,
-				Residuals = previous.Results.Steady.Residuals.Count > 0
-					? previous.Results.Steady.Residuals
+				Residuals = document.Results.Steady.Residuals.Count > 0
+					? document.Results.Steady.Residuals
 					: ReadResiduals(Path.Combine(work, "results", "run.log")),
 			};
+		}, out CfdResultSummary? enriched))
+		{
 			document = document with { Results = document.Results with { Steady = enriched } };
 			CfdCaseStore.Save(casePath, document);
 			Console.WriteLine($"CacheHit: {document.SolveHash}");
-			return enriched.Status == CfdRunStatus.Converged ? 0 : 2;
+			return enriched!.Status == CfdRunStatus.Converged ? 0 : 2;
 		}
+		document = document with { Results = new() };
+		CfdCaseStore.Save(casePath, document);
 		WslOpenFoamEnvironment environment = await WslOpenFoamEnvironment.DetectAsync(
 			document.AnalysisMode, document.Compute);
 		WslOpenFoamRunner runner = new(environment);
@@ -609,36 +610,21 @@ internal static class Program
 
 	private static async Task<int> RunTransient(
 		string casePath,
-		CfdCaseDocument previous,
 		CfdCaseDocument document,
 		LoadedGasPackage package,
 		string work)
 	{
 		string fullCase = Path.GetFullPath(casePath);
-		if (previous.Results.Transient is CfdTransientResultReference cached
-			&& previous.SolveHash == document.SolveHash
-			&& previous.CaptureHash == document.CaptureHash
-			&& previous.ResultHash == document.ResultHash)
+		if (CfdResultCache.TryReadTransient(fullCase, document))
 		{
-			string cachedPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(fullCase)!, cached.RelativePath));
-			if (File.Exists(cachedPath))
-			{
-				using FgFlowResultSequence validation = new(cachedPath, cached.Sha256);
-				if (validation.FrameCount == cached.FrameCount)
-				{
-					Console.WriteLine($"CacheHit: {document.ResultHash}");
-					return cached.Periodicity.Passed ? 0 : 2;
-				}
-			}
+			Console.WriteLine($"CacheHit: {document.ResultHash}");
+			return document.Results.Transient!.Periodicity.Passed ? 0 : 2;
 		}
+		document = document with { Results = document.Results with { Transient = null, TransientSummary = null } };
+		CfdCaseStore.Save(fullCase, document);
 
 		string retainedResults = Path.Combine(work, "results");
-		string retainedStatusPath = Path.Combine(retainedResults, "run-status.txt");
-		bool reuseCapture = previous.SolveHash == document.SolveHash
-			&& File.Exists(retainedStatusPath)
-			&& File.ReadAllText(retainedStatusPath).Trim() == "transient-complete"
-			&& Directory.Exists(Path.Combine(retainedResults, "VTK"))
-			&& Directory.Exists(Path.Combine(retainedResults, "postProcessing"));
+		bool reuseCapture = CfdResultCache.CanReuseCapture(retainedResults, document);
 		OpenFoamRunResult run;
 		if (reuseCapture)
 		{
@@ -1113,19 +1099,8 @@ internal static class Program
 			work);
 		WslOpenFoamEnvironment environment = await WslOpenFoamEnvironment.DetectAsync(
 			document.AnalysisMode, document.Compute);
-		string meshHash = CfdCaseStore.ComputeMeshHash(document, environment.Fingerprint);
-		string solveHash = CfdCaseStore.ComputeSolveHash(document, environment.Fingerprint, meshHash);
-		string? captureHash = document.AnalysisMode == CfdAnalysisMode.EngineTransient
-			? CfdCaseStore.ComputeCaptureHash(document, solveHash)
-			: null;
-		string? resultHash = captureHash == null ? null : CfdCaseStore.ComputeResultHash(document, captureHash);
-		document = document with
+		document = CfdResultCache.ApplyPreparation(document, environment.Fingerprint) with
 		{
-			Toolchain = environment.Fingerprint,
-			MeshHash = meshHash,
-			SolveHash = solveHash,
-			CaptureHash = captureHash,
-			ResultHash = resultHash,
 			MatchingDiagnostics = prepared.Diagnostics.ToList(),
 		};
 		OpenFoamCaseGenerator.Generate(work, document, package, prepared.Geometry);

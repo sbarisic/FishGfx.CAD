@@ -116,6 +116,9 @@ public sealed class WslOpenFoamRunner
 		string fullCase = Path.GetFullPath(windowsCaseDirectory);
 		string results = Path.Combine(fullCase, "results");
 		Directory.CreateDirectory(results);
+		CfdResultCache.InvalidateCapture(results);
+		foreach (string name in new[] { "run-status.txt", "accepted-cycle.txt", "run.log" })
+			File.Delete(Path.Combine(results, name));
 		WriteScripts(fullCase, environment.EnvironmentScript, meshHash, document);
 		string windowsWslPath = await GetWslPath(fullCase, cancellationToken);
 		string runtime = $"$HOME/.local/share/FishGfx.CFD/cases/{caseId:D}/{solveHash}";
@@ -166,7 +169,7 @@ public sealed class WslOpenFoamRunner
 			: null;
 		ProcessResult processResult = await run;
 		bool cancelled = cancellationToken.IsCancellationRequested;
-		string copy = $"runtime={runtime}; mkdir -p {WslOpenFoamEnvironment.Q(windowsWslPath + "/results")}; "
+		string copy = $"set -e; runtime={runtime}; mkdir -p {WslOpenFoamEnvironment.Q(windowsWslPath + "/results")}; "
 			+ $"test ! -f \"$runtime/run.log\" || cp \"$runtime/run.log\" {WslOpenFoamEnvironment.Q(windowsWslPath + "/results/run.log")}; "
 			+ $"test ! -f \"$runtime/run-status.txt\" || cp \"$runtime/run-status.txt\" {WslOpenFoamEnvironment.Q(windowsWslPath + "/results/run-status.txt")}; "
 			+ $"test ! -f \"$runtime/accepted-cycle.txt\" || cp \"$runtime/accepted-cycle.txt\" {WslOpenFoamEnvironment.Q(windowsWslPath + "/results/accepted-cycle.txt")}; "
@@ -174,7 +177,7 @@ public sealed class WslOpenFoamRunner
 			+ $"test ! -d \"$runtime/VTK\" || {{ rm -rf {WslOpenFoamEnvironment.Q(windowsWslPath + "/results/VTK")}; cp -a \"$runtime/VTK\" {WslOpenFoamEnvironment.Q(windowsWslPath + "/results/VTK")}; }}; "
 			+ $"test ! -d \"$runtime/postProcessing\" || {{ rm -rf {WslOpenFoamEnvironment.Q(windowsWslPath + "/results/postProcessing")}; cp -a \"$runtime/postProcessing\" {WslOpenFoamEnvironment.Q(windowsWslPath + "/results/postProcessing")}; }}; "
 			+ $"test ! -d \"$runtime/mesh-cache/{meshHash}\" || {{ mkdir -p {WslOpenFoamEnvironment.Q(windowsWslPath + "/mesh-cache")}; rm -rf {WslOpenFoamEnvironment.Q(windowsWslPath + "/mesh-cache/" + meshHash)}; cp -a \"$runtime/mesh-cache/{meshHash}\" {WslOpenFoamEnvironment.Q(windowsWslPath + "/mesh-cache/" + meshHash)}; }}";
-		await WslOpenFoamEnvironment.RunProcessAsync(
+		ProcessResult copyResult = await WslOpenFoamEnvironment.RunProcessAsync(
 			"wsl.exe",
 			["-d", environment.Distribution, "--", "bash", "-lc", WslOpenFoamEnvironment.EncodeBash(copy)],
 			CancellationToken.None);
@@ -185,16 +188,20 @@ public sealed class WslOpenFoamRunner
 		if (File.Exists(acceptedCyclePath)
 			&& int.TryParse(File.ReadAllText(acceptedCyclePath).Trim(), out int capturedCycle))
 			acceptedCycle = capturedCycle;
-		CfdRunStatus status = cancelled ? CfdRunStatus.Cancelled : statusText switch
+		CfdRunStatus status = cancelled ? CfdRunStatus.Cancelled
+			: copyResult.ExitCode != 0 ? CfdRunStatus.FatalError : statusText switch
 		{
-			"converged" => CfdRunStatus.Converged,
-			"maximum-iterations" => CfdRunStatus.MaximumIterations,
-			"transient-complete" when acceptedCycle.HasValue => CfdRunStatus.PeriodicConverged,
-			"transient-complete" => CfdRunStatus.MaximumCyclesWithoutPeriodicity,
+			"converged" when processResult.ExitCode == 0 => CfdRunStatus.Converged,
+			"maximum-iterations" when processResult.ExitCode == 0 => CfdRunStatus.MaximumIterations,
+			"transient-complete" when processResult.ExitCode == 0 && acceptedCycle.HasValue => CfdRunStatus.PeriodicConverged,
+			"transient-complete" when processResult.ExitCode == 0 => CfdRunStatus.MaximumCyclesWithoutPeriodicity,
 			"timestep-collapse" => CfdRunStatus.TimeStepCollapse,
 			"cancelled" => CfdRunStatus.Cancelled,
 			_ => CfdRunStatus.FatalError,
 		};
+		if (statusText == "transient-complete" && !cancelled
+			&& processResult.ExitCode == 0 && copyResult.ExitCode == 0)
+			CfdResultCache.RecordCapture(results, document);
 		if ((status is CfdRunStatus.FatalError or CfdRunStatus.Cancelled or CfdRunStatus.TimeStepCollapse)
 			&& !retainFailedRuntime)
 		{

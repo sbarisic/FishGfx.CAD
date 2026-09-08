@@ -6,6 +6,47 @@ namespace FishGfx.ManifoldCad.Tests;
 
 public sealed class CollectorSystemTests
 {
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void UnrelatedCollectorCreationPreservesInFlightState(bool completesDuringTransaction)
+	{
+		var (project, runners) = CreateFourRunnerProject();
+		Assert.True(project.TryCreateCollectorSystem(runners.Take(2).Select(runner => runner.Id),
+			CollectorLayoutPreset.Row, "First", out CadCollectorSystem first, out string error), error);
+		string hash = CadGeometryDependencyHash.Collector(project, first);
+		first.ExactBuild.Request(first.GenerationRevision, hash);
+		Assert.True(first.ExactBuild.TryBegin(first.GenerationRevision, hash));
+		CollectorSystemTransaction transaction = CollectorSystemTransaction.Begin(project);
+		Assert.True(transaction.TryCreate(runners.Skip(2).Select(runner => runner.Id),
+			CollectorLayoutPreset.Row, "Second", null, out _, out error), error);
+		if (completesDuringTransaction)
+			Assert.True(first.ExactBuild.TryPublish(first.GenerationRevision, hash));
+		Assert.True(transaction.Commit(out error), error);
+		Assert.Same(first, project.CollectorSystems.Single(system => system.Id == first.Id));
+		if (!completesDuringTransaction)
+			Assert.True(first.ExactBuild.TryPublish(first.GenerationRevision, hash));
+		Assert.True(project.CollectorSystems.Single(system => system.Id == first.Id).ExactBuild.IsCurrent);
+	}
+
+	[Fact]
+	public void ChangedCollectorRetiresPreviousGenerationBeforeItCanPublish()
+	{
+		var (project, firstRunner, secondRunner) = CreateTwoRunnerProject();
+		Assert.True(project.TryCreateCollectorSystem([firstRunner.Id, secondRunner.Id],
+			CollectorLayoutPreset.Row, "First", out CadCollectorSystem first, out string error), error);
+		string hash = CadGeometryDependencyHash.Collector(project, first);
+		first.ExactBuild.Request(first.GenerationRevision, hash);
+		Assert.True(first.ExactBuild.TryBegin(first.GenerationRevision, hash));
+		CollectorSystemTransaction transaction = CollectorSystemTransaction.Begin(project);
+		Assert.True(transaction.TryUpdate(first.Id, system => system.OverlapLength += 1, out error), error);
+		Assert.True(transaction.Commit(out error), error);
+		bool committed = false;
+		Assert.False(first.ExactBuild.TryPublish(first.GenerationRevision, hash, () => committed = true));
+		Assert.False(committed);
+		Assert.False(project.CollectorSystems.Single().ExactBuild.IsCurrent);
+	}
+
 	[Fact]
 	public void AreaPreservingOutletSumsMemberGasAreas()
 	{

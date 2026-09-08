@@ -5,6 +5,32 @@ namespace FishGfx.CFD.Tests;
 
 public sealed class CfdMetricsTests
 {
+	[Theory]
+	[InlineData(0, 2, 1)]
+	[InlineData(1, 3, 0.75)]
+	[InlineData(3, 1, 0.25)]
+	[InlineData(2, 0, 0)]
+	[InlineData(0, 0, 0)]
+	public void TransientBackflowUsesGrossMagnitude(double forward, double reverse, double expected)
+	{
+		LegacyVtkDataSet MixedPatch(double direction)
+		{
+			LegacyVtkDataSet patch = Patch(101325, 1, 0.1, default);
+			// Two equal-area faces with opposing velocities.
+			patch = new() { Points = patch.Points, Cells = [patch.Cells[0], patch.Cells[0]] };
+			patch.CellScalars["p"] = [101325, 101325];
+			patch.CellScalars["rho"] = [1, 1];
+			patch.CellScalars["Ma"] = [0.1, 0.1];
+			patch.CellVectors["U"] = [new(0, 0, direction * forward), new(0, 0, -direction * reverse)];
+			return patch;
+		}
+		var (metric, _) = CfdMetrics.CalculateTransientFrame(0, 0, 0,
+			[new("in", "inlet", MixedPatch(-1)), new("out", "outlet", MixedPatch(1))],
+			CfdFluidPreset.IdealAirExhaustV1, 1e-5);
+		Assert.Equal(expected, metric.LocalInletBackflowFraction, 12);
+		Assert.Equal(expected, metric.OutletBackflowFraction, 12);
+	}
+
 	[Fact]
 	public void PressureLossUsesMassFluxWeightedTotalPressure()
 	{

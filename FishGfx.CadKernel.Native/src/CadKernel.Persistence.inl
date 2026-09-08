@@ -277,7 +277,7 @@ fgcad_status fgcad_document_save_xcaf(fgcad_document* document, const char* path
 		}
 
 		std::string path = require_text(path_utf8, "path_utf8");
-		Handle(TDocStd_Document) xcaf = make_xcaf_document(
+		auto xcaf = make_xcaf_document(
 			document->parts,
 			document->runners,
 			document->selectors,
@@ -285,8 +285,15 @@ fgcad_status fgcad_document_save_xcaf(fgcad_document* document, const char* path
 			true
 		);
 		Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
-		PCDM_StoreStatus status = application->SaveAs(xcaf, extended(path));
-		application->Close(xcaf);
+		// OCCT can report PCDM_SS_OK without writing when the parent is missing.
+		std::filesystem::path target = std::filesystem::absolute(std::filesystem::u8path(path));
+		if (!std::filesystem::is_directory(target.parent_path())
+			|| (std::filesystem::exists(target) && !std::filesystem::is_regular_file(target)))
+		{
+			last_error = "The XCAF output path must name a file in an existing directory.";
+			return FGCAD_STATUS_IO_FAILED;
+		}
+		PCDM_StoreStatus status = application->SaveAs(xcaf->document, extended(path));
 
 		if (status != PCDM_SS_OK)
 		{
@@ -308,6 +315,7 @@ fgcad_status fgcad_document_load_xcaf(fgcad_document* document, const char* path
 		}
 
 		Handle(TDocStd_Document) xcaf;
+		auto owner = std::make_shared<xcaf_document_owner>();
 		Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
 		BinXCAFDrivers::DefineFormat(application);
 		PCDM_ReaderStatus status = application->Open(
@@ -322,10 +330,48 @@ fgcad_status fgcad_document_load_xcaf(fgcad_document* document, const char* path
 			return FGCAD_STATUS_IO_FAILED;
 		}
 
+		owner->document = xcaf;
 		Handle(XCAFDoc_ShapeTool) shapes = XCAFDoc_DocumentTool::ShapeTool(xcaf->Main());
 		NCollection_Sequence<TDF_Label> roots;
 		shapes->GetFreeShapes(roots);
 		fgcad_document replacement;
+
+		auto restore_sources = [&](const TDF_Label& label, const TopoDS_Shape& shape)
+		{
+			std::vector<TopoDS_Face> faces;
+			for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More(); explorer.Next())
+				faces.push_back(TopoDS::Face(explorer.Current()));
+			std::vector<runner_source> sources;
+			for (TDF_ChildIterator child(label, false); child.More(); child.Next())
+			{
+				std::string name = label_name(child.Value());
+				if (name.rfind("FGSOURCE:V1:", 0) != 0) continue;
+				std::string fields = name.substr(12);
+				size_t first = fields.find(':');
+				size_t second = fields.find(':', first == std::string::npos ? first : first + 1);
+				if (first == std::string::npos || second == std::string::npos)
+					throw std::invalid_argument("Invalid archived face source identity.");
+				int kind = std::stoi(fields.substr(0, first));
+				if (kind < FGCAD_SOURCE_RUNNER_NODE || kind > FGCAD_SOURCE_COLLECTOR_OUTLET)
+					throw std::invalid_argument("Invalid archived face source kind.");
+				runner_source source;
+				source.kind = static_cast<fgcad_geometry_source_kind>(kind);
+				source.owner_id = decode_label_text(fields.substr(first + 1, second - first - 1));
+				source.id = decode_label_text(fields.substr(second + 1));
+				Handle(TDataStd_IntegerArray) indices;
+				if (!child.Value().FindAttribute(TDataStd_IntegerArray::GetID(), indices))
+					throw std::invalid_argument("Archived face source indices are missing.");
+				for (int index = indices->Lower(); index <= indices->Upper(); ++index)
+				{
+					int face = indices->Value(index);
+					if (face < 1 || static_cast<size_t>(face) > faces.size())
+						throw std::invalid_argument("Archived face source index is out of range.");
+					source.faces.push_back(faces[face - 1]);
+				}
+				sources.push_back(std::move(source));
+			}
+			return sources;
+		};
 
 		auto load_component = [&](const TDF_Label& label)
 		{
@@ -423,6 +469,7 @@ fgcad_status fgcad_document_load_xcaf(fgcad_document* document, const char* path
 					runner.gas_end_cap = existing->second.gas_end_cap;
 				}
 				runner.shape = shape.Moved(TopLoc_Location(placement));
+				runner.sources = restore_sources(label, runner.shape);
 				replacement.runners[runner.id] = std::move(runner);
 				return;
 			}
@@ -475,6 +522,7 @@ fgcad_status fgcad_document_load_xcaf(fgcad_document* document, const char* path
 						existing->second.gas_entrance_group_runner_ids;
 				}
 				collector.shape = shape.Moved(TopLoc_Location(placement));
+				collector.sources = restore_sources(label, collector.shape);
 				replacement.collectors[collector.id] = std::move(collector);
 				return;
 			}
@@ -490,7 +538,7 @@ fgcad_status fgcad_document_load_xcaf(fgcad_document* document, const char* path
 			part.name = separator == std::string::npos ? "Part" : name.substr(separator + 1);
 			part.shape = shape;
 			part.placement = placement;
-			part.source_document = xcaf;
+			part.source_document = owner;
 			part.source_root = is_reference ? referred : label;
 			rebuild_topology(part);
 			replacement.parts[part.id] = std::move(part);
@@ -590,7 +638,7 @@ fgcad_status fgcad_document_export_step_ap242(fgcad_document* document, const ch
 				"STEP export cannot read an uncommitted exact-geometry publication.");
 		}
 
-		Handle(TDocStd_Document) xcaf = make_xcaf_document(
+		auto xcaf = make_xcaf_document(
 			document->parts,
 			document->runners,
 			document->selectors,
@@ -600,7 +648,7 @@ fgcad_status fgcad_document_export_step_ap242(fgcad_document* document, const ch
 		STEPCAFControl_Writer writer;
 		Interface_Static::SetCVal("write.step.schema", "AP242DIS");
 
-		if (!writer.Perform(xcaf, require_text(path_utf8, "path_utf8").c_str()))
+		if (!writer.Perform(xcaf->document, require_text(path_utf8, "path_utf8").c_str()))
 		{
 			last_error = "STEPCAFControl_Writer failed to export the AP242 assembly.";
 			return FGCAD_STATUS_IO_FAILED;
@@ -629,12 +677,12 @@ fgcad_status fgcad_document_export_gas_step_ap242(
 				"Gas STEP export cannot read an uncommitted exact-geometry publication.");
 		}
 
-		Handle(TDocStd_Document) xcaf = make_gas_xcaf_document(
+		auto xcaf = make_gas_xcaf_document(
 			document->runners,
 			document->collectors);
 		STEPCAFControl_Writer writer;
 		Interface_Static::SetCVal("write.step.schema", "AP242DIS");
-		if (!writer.Perform(xcaf, require_text(path_utf8, "path_utf8").c_str()))
+		if (!writer.Perform(xcaf->document, require_text(path_utf8, "path_utf8").c_str()))
 		{
 			last_error = "STEPCAFControl_Writer failed to export the gas-only AP242 assembly.";
 			return FGCAD_STATUS_IO_FAILED;

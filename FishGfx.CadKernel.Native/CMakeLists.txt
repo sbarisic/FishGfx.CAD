@@ -61,6 +61,14 @@ endif()
 include(CTest)
 
 if(BUILD_TESTING)
+	add_executable(FishGfx.CadKernel.Native.DocumentOwnershipTests tests/DocumentOwnershipTests.cpp)
+	target_compile_features(FishGfx.CadKernel.Native.DocumentOwnershipTests PRIVATE cxx_std_17)
+	target_include_directories(FishGfx.CadKernel.Native.DocumentOwnershipTests PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/include ${OpenCASCADE_INCLUDE_DIR})
+	target_link_libraries(FishGfx.CadKernel.Native.DocumentOwnershipTests PRIVATE
+		FishGfx.CadKernel.Native TKXCAF TKLCAF TKCDF TKernel)
+	add_test(NAME FishGfx.CadKernel.Native.DocumentOwnershipTests
+		COMMAND FishGfx.CadKernel.Native.DocumentOwnershipTests)
 	add_executable(FishGfx.CadKernel.Native.CurvePerformanceTests
 		tests/CurvePerformanceTests.cpp
 	)

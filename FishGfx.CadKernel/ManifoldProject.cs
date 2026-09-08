@@ -581,7 +581,23 @@ public sealed class ManifoldProject
 				runner.CommitEdit();
 			}
 		}
+		CadCollectorSystem[] replacements = systems.Select(system =>
+		{
+			CadCollectorSystem current = collectorSystems.FirstOrDefault(item => item.Id == system.Id);
+			if (current != null && current.GenerationRevision == system.GenerationRevision)
+			{
+				// Geometry edits advance the generation. Keep live build state and any
+				// completion that arrived after this transaction took its snapshot.
+				current.Name = system.Name;
+				return current;
+			}
+			current?.ExactBuild.MarkStale(system.GenerationRevision);
+			return system.DeepClone();
+		}).ToArray();
+		foreach (CadCollectorSystem removed in collectorSystems.Where(current =>
+			systems.All(system => system.Id != current.Id)))
+			removed.ExactBuild.MarkStale(removed.GenerationRevision);
 		collectorSystems.Clear();
-		collectorSystems.AddRange(systems.Select(system => system.DeepClone()));
+		collectorSystems.AddRange(replacements);
 	}
 }

@@ -1388,6 +1388,8 @@ int main()
 		0.2,
 		&hidden_member) == FGCAD_STATUS_OK,
 		"Hidden collector member runner was not retained by project XCAF");
+	require(fgcad_tessellation_source_count(hidden_member) > 0,
+		"Hidden member face provenance was lost by XCAF");
 	fgcad_tessellation_destroy(hidden_member);
 	fgcad_tessellation* reopened_collector = nullptr;
 	require(fgcad_document_tessellate_collector_system(
@@ -1397,6 +1399,8 @@ int main()
 		0.2,
 		&reopened_collector) == FGCAD_STATUS_OK,
 		"Fused collector system was not retained by project XCAF");
+	require(fgcad_tessellation_source_count(reopened_collector) > 0,
+		"Collector face provenance was lost by XCAF");
 	fgcad_tessellation_destroy(reopened_collector);
 	require(
 		fgcad_document_tessellate_part(selected_reopened, part_id, 0.25, 0.2, &tessellation) == FGCAD_STATUS_OK,

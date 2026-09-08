@@ -26,8 +26,8 @@ public static class CfdMetrics
 		double outletP0 = Math.Abs(outlet.NetMassFlow) > double.Epsilon
 			? outlet.TotalPressureFlux / outlet.NetMassFlow : 0;
 		double? pressureLoss = state == CfdTransientMetricState.Valid ? inletP0 - outletP0 : null;
-		double inletGross = Math.Abs(inlet.NetMassFlow) + 2 * inlet.ReverseMassFlow;
-		double outletGross = Math.Abs(outlet.NetMassFlow) + 2 * outlet.ReverseMassFlow;
+		double inletGross = inlet.NetMassFlow + 2 * inlet.ReverseMassFlow;
+		double outletGross = outlet.NetMassFlow + 2 * outlet.ReverseMassFlow;
 		ClosedInletMotion closedMotion = IntegrateClosedInletMotion(
 			patches,
 			nominallyClosedInletPatches ?? new HashSet<string>(StringComparer.Ordinal));

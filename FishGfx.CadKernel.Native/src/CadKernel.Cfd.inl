@@ -201,15 +201,15 @@ fgcad_status fgcad_cfd_geometry_import_step(const char* path_utf8, fgcad_cfd_geo
 		auto result = std::make_unique<fgcad_cfd_geometry>();
 		Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
 		BinXCAFDrivers::DefineFormat(application);
-		application->NewDocument("BinXCAF", result->document);
+		application->NewDocument("BinXCAF", result->owner.document);
 		STEPCAFControl_Reader reader;
 		if (reader.ReadFile(require_text(path_utf8, "path_utf8").c_str()) != IFSelect_RetDone
-			|| !reader.Transfer(result->document))
+			|| !reader.Transfer(result->owner.document))
 		{
 			last_error = "The CFD gas STEP could not be imported.";
 			return FGCAD_STATUS_IMPORT_FAILED;
 		}
-		Handle(XCAFDoc_ShapeTool) shapes = XCAFDoc_DocumentTool::ShapeTool(result->document->Main());
+		Handle(XCAFDoc_ShapeTool) shapes = XCAFDoc_DocumentTool::ShapeTool(result->owner.document->Main());
 		NCollection_Sequence<TDF_Label> roots;
 		shapes->GetFreeShapes(roots);
 		for (int root_index = 1; root_index <= roots.Length(); ++root_index)

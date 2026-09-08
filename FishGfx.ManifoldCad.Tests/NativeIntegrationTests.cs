@@ -8,6 +8,36 @@ namespace FishGfx.ManifoldCad.Tests;
 public sealed class NativeIntegrationTests
 {
 	[Fact]
+	public async Task FaceSourcesSurviveRepeatedXcafRoundTrips()
+	{
+		CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+		var (project, _, runner) = RunnerGraphTests.CreateProject();
+		using CadDocument document = await CadDocument.CreateAsync(cancellationToken);
+		await document.BuildRunnerAsync(runner,
+			await project.EvaluateRunnerAsync(document, runner, cancellationToken), cancellationToken);
+		string[] Sources(CadTessellation mesh) => mesh.Faces.Select(face =>
+			$"{face.TopologyId}:" + string.Join("|", face.Sources.Select(source =>
+				$"{source.SourceKind}:{source.OwnerId}:{source.ElementId}").Order())).ToArray();
+		CadTessellation before = (await document.TessellateRunnerAsync(
+			runner.Id, cancellationToken: cancellationToken)).Value;
+		Assert.All(before.Faces, face => Assert.NotEmpty(face.Sources));
+		string[] expected = Sources(before);
+		string path = Path.Combine(Path.GetTempPath(), $"fishgfx-provenance-{Guid.NewGuid():N}.xbf");
+		try
+		{
+			for (int index = 0; index < 2; ++index)
+			{
+				await document.SaveXcafAsync(path, cancellationToken);
+				await document.LoadXcafAsync(path, cancellationToken);
+				CadTessellation after = (await document.TessellateRunnerAsync(
+					runner.Id, cancellationToken: cancellationToken)).Value;
+				Assert.Equal(expected, Sources(after));
+			}
+		}
+		finally { File.Delete(path); }
+	}
+
+	[Fact]
 	public async Task StandaloneRunnerGasPackageIsDeterministicAndSurvivesXcafReload()
 	{
 		CancellationToken cancellationToken = TestContext.Current.CancellationToken;

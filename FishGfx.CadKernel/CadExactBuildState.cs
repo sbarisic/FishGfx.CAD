@@ -222,7 +222,7 @@ public sealed class CadExactBuildState
 public static class CadBuildCompatibility
 {
 	public const uint NativeAbiVersion = 12;
-	public const string BuilderVersion = "runner-sew-2.runner-gas-1.collector-sew-6.collector-gas-5.collector-branch-solver-1.transactional-publish-1.gas-package-1";
+	public const string BuilderVersion = "runner-sew-2.runner-gas-1.collector-sew-6.collector-gas-5.collector-branch-solver-1.transactional-publish-1.gas-package-1.face-provenance-1";
 	public const string OcctVersion = "8.0.0";
 	public const int SewingPolicyVersion = 3;
 }

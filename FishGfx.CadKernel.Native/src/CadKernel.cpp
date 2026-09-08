@@ -99,6 +99,7 @@
 #include <Standard_Failure.hxx>
 #include <TCollection_ExtendedString.hxx>
 #include <TDataStd_Name.hxx>
+#include <TDataStd_IntegerArray.hxx>
 #include <TDF_ChildIterator.hxx>
 #include <TDocStd_Document.hxx>
 #include <TNaming_Selector.hxx>
@@ -205,6 +206,22 @@ struct topology_record
 	TopoDS_Shape shape;
 };
 
+// Registered OCCT documents need Close in addition to releasing their handles.
+// Several parts from one archive share this owner.
+struct xcaf_document_owner
+{
+	Handle(TDocStd_Document) document;
+	xcaf_document_owner() = default;
+	xcaf_document_owner(const xcaf_document_owner&) = delete;
+	xcaf_document_owner& operator=(const xcaf_document_owner&) = delete;
+	~xcaf_document_owner() noexcept
+	{
+		if (document.IsNull()) return;
+		try { XCAFApp_Application::GetApplication()->Close(document); }
+		catch (...) { append_native_log("error", "Failed to close an owned XCAF document."); }
+	}
+};
+
 struct part_record
 {
 	std::string id;
@@ -212,7 +229,7 @@ struct part_record
 	TopoDS_Shape shape;
 	gp_Trsf placement;
 	std::vector<topology_record> topology;
-	Handle(TDocStd_Document) source_document;
+	std::shared_ptr<xcaf_document_owner> source_document;
 	TDF_Label source_root;
 };
 
@@ -548,7 +565,8 @@ void rebuild_topology(part_record& part)
 
 void import_step(part_record& part, const std::string& path)
 {
-	Handle(TDocStd_Document) source;
+	auto owner = std::make_shared<xcaf_document_owner>();
+	Handle(TDocStd_Document)& source = owner->document;
 	Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
 	BinXCAFDrivers::DefineFormat(application);
 	application->NewDocument("BinXCAF", source);
@@ -590,12 +608,40 @@ void import_step(part_record& part, const std::string& path)
 		shapes->UpdateAssemblies();
 	}
 
-	part.source_document = source;
+	part.source_document = owner;
 	part.source_root = root;
 	part.shape = shapes->GetShape(root);
 }
 
-Handle(TDocStd_Document) make_xcaf_document(
+void store_face_sources(
+	const TDF_Label& owner_label,
+	const TopoDS_Shape& shape,
+	const std::vector<runner_source>& sources)
+{
+	std::vector<TopoDS_Face> faces;
+	for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More(); explorer.Next())
+		faces.push_back(TopoDS::Face(explorer.Current()));
+	for (const runner_source& source : sources)
+	{
+		std::vector<int> indices;
+		for (size_t index = 0; index < faces.size(); ++index)
+		{
+			if (std::any_of(source.faces.begin(), source.faces.end(), [&](const TopoDS_Face& face)
+				{ return face.IsSame(faces[index]); }))
+				indices.push_back(static_cast<int>(index + 1));
+		}
+		if (indices.empty()) continue;
+		TDF_Label label = owner_label.NewChild();
+		TDataStd_Name::Set(label, extended(
+			"FGSOURCE:V1:" + std::to_string(static_cast<int>(source.kind)) + ":"
+			+ encode_label_text(source.owner_id) + ":" + encode_label_text(source.id)));
+		auto values = TDataStd_IntegerArray::Set(label, 1, static_cast<int>(indices.size()));
+		for (size_t index = 0; index < indices.size(); ++index)
+			values->SetValue(static_cast<int>(index + 1), indices[index]);
+	}
+}
+
+std::shared_ptr<xcaf_document_owner> make_xcaf_document(
 	const std::unordered_map<std::string, part_record>& parts,
 	const std::unordered_map<std::string, runner_record>& runners,
 	const std::unordered_map<std::string, selector_record>& selectors,
@@ -603,7 +649,8 @@ Handle(TDocStd_Document) make_xcaf_document(
 	bool include_hidden_member_definitions
 )
 {
-	Handle(TDocStd_Document) result;
+	auto owner = std::make_shared<xcaf_document_owner>();
+	Handle(TDocStd_Document)& result = owner->document;
 	Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
 	BinXCAFDrivers::DefineFormat(application);
 	application->NewDocument("BinXCAF", result);
@@ -621,10 +668,10 @@ Handle(TDocStd_Document) make_xcaf_document(
 		const part_record& part = entry.second;
 		TDF_Label definition;
 
-		if (!part.source_document.IsNull() && !part.source_root.IsNull())
+		if (part.source_document && !part.source_root.IsNull())
 		{
 			Handle(XCAFDoc_ShapeTool) source_shapes = XCAFDoc_DocumentTool::ShapeTool(
-				part.source_document->Main()
+				part.source_document->document->Main()
 			);
 			NCollection_DataMap<TDF_Label, TDF_Label> label_map;
 			definition = XCAFDoc_Editor::CloneShapeLabel(part.source_root, source_shapes, shapes, label_map);
@@ -716,6 +763,7 @@ Handle(TDocStd_Document) make_xcaf_document(
 					definition,
 					extended("FGRUNNERDEF:" + runner.id + ":" + runner.name)
 				);
+				store_face_sources(definition, runner.shape, runner.sources);
 			}
 			continue;
 		}
@@ -723,6 +771,8 @@ Handle(TDocStd_Document) make_xcaf_document(
 		TDF_Label definition = shapes->AddShape(runner.shape, false);
 		TDF_Label label = shapes->AddComponent(assembly, definition, TopLoc_Location());
 		TDataStd_Name::Set(label, extended("FGRUNNER:" + runner.id + ":" + runner.name));
+		if (include_hidden_member_definitions)
+			store_face_sources(label, runner.shape, runner.sources);
 	}
 
 	for (const auto& entry : collectors)
@@ -774,18 +824,21 @@ Handle(TDocStd_Document) make_xcaf_document(
 		TDataStd_Name::Set(label, extended(
 			"FGCOLLECTOR:V2:" + collector.id + ":"
 				+ encode_label_text(collector.name) + ":" + members));
+		if (include_hidden_member_definitions)
+			store_face_sources(label, collector.shape, collector.sources);
 	}
 
 	shapes->UpdateAssemblies();
 
-	return result;
+	return owner;
 }
 
-Handle(TDocStd_Document) make_gas_xcaf_document(
+std::shared_ptr<xcaf_document_owner> make_gas_xcaf_document(
 	const std::unordered_map<std::string, runner_record>& runners,
 	const std::unordered_map<std::string, collector_record>& collectors)
 {
-	Handle(TDocStd_Document) result;
+	auto owner = std::make_shared<xcaf_document_owner>();
+	Handle(TDocStd_Document)& result = owner->document;
 	Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
 	BinXCAFDrivers::DefineFormat(application);
 	application->NewDocument("BinXCAF", result);
@@ -864,7 +917,7 @@ Handle(TDocStd_Document) make_gas_xcaf_document(
 	}
 
 	shapes->UpdateAssemblies();
-	return result;
+	return owner;
 }
 
 std::string label_name(const TDF_Label& label)
@@ -1169,7 +1222,7 @@ struct cfd_opening_region
 
 struct fgcad_cfd_geometry
 {
-	Handle(TDocStd_Document) document;
+	xcaf_document_owner owner;
 	std::vector<cfd_path_record> paths;
 	TopoDS_Shape selected_shape;
 	std::vector<cfd_opening_region> openings;
