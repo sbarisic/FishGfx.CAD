@@ -21,7 +21,8 @@ internal sealed partial class ManifoldCadApplication
 			UploadPart(part);
 			viewport.Fit();
 			RefreshUi();
-			ui.SetStatus($"Imported {part.Name}");
+			SwitchTool(BuildTool.Runner);
+			ui.SetStatus($"Imported {part.Name}. Click a highlighted port to draw a runner.");
 		});
 	}
 
@@ -166,6 +167,13 @@ internal sealed partial class ManifoldCadApplication
 			return;
 		}
 
+		if (node.DefinitionId == RunnerNodes.CubicBezier && ActiveRunner != null &&
+			FindBoundInlet(ActiveRunner.Id, node.Id) != null && properties[index] != "startHandleLength")
+		{
+			ui.SetStatus("Select the collector inlet to move this endpoint.");
+			ShowNodeInspector(node);
+			return;
+		}
 		node.Properties[properties[index]] = value.ToString("G17", CultureInfo.InvariantCulture);
 		if (ActiveRunner != null)
 		{
@@ -305,7 +313,7 @@ internal sealed partial class ManifoldCadApplication
 			candidate.Inlets.Any(inlet => inlet.Binding?.RunnerId == runnerId));
 		CadCollectorInlet inlet = system?.Inlets.FirstOrDefault(
 			item => item.Binding?.RunnerId == runnerId);
-		project.SetActiveCollector(system?.Id, inlet?.Id);
+		project.SetActiveCollector(system?.Id, system?.CompactRadial == true ? null : inlet?.Id);
 		evaluation = evaluations.TryGetValue(runnerId, out RunnerEvaluationResult value)
 			? value : project.EvaluateRunnerAsync(document, ActiveRunner).GetAwaiter().GetResult();
 		nodeCanvas.ClearSelection();
@@ -315,7 +323,7 @@ internal sealed partial class ManifoldCadApplication
 
 	private void RegenerateRunner(CadRunner runner, bool exactBuild = false)
 	{
-		if (!autoMode)
+		if (!autoMode || autoBuilder)
 		{
 			QueueRunnerRegeneration(runner, exactBuild);
 			return;
@@ -579,6 +587,8 @@ internal sealed partial class ManifoldCadApplication
 			return;
 		}
 
+		project.SetActiveCollector(null);
+		nodeCanvas.ClearSelection();
 		selectedPart = project.Parts.FirstOrDefault(part => part.Id == selection.PartId.Value);
 		selectedMate = project.Mates.FirstOrDefault(mate => mate.PartId == selection.PartId.Value
 			&& mate.Topology?.TopologyId == selection.TopologyId);

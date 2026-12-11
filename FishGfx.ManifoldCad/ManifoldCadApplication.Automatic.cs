@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using FishGfx.Cad;
 using FishGfx.Graphics;
 
@@ -18,6 +19,16 @@ internal sealed partial class ManifoldCadApplication
 		if (!autoFrameCaptured || autoVisibleSamples < 4)
 		{
 			throw new InvalidOperationException("Automatic graphical validation captured an empty frame.");
+		}
+
+		if (autoImport)
+		{
+			// The light file list must cover the dark viewport on the opening frame.
+			Color center = window.GetPixel(window.Width / 2, window.Height / 2);
+			if (!ui.Modal || center.R < 128 || center.G < 128 || center.B < 128)
+				throw new InvalidOperationException("Import STEP did not draw the file picker on the opening frame.");
+			Console.WriteLine($"MANIFOLD_CAD_IMPORT_OK frames={autoRenderedFrames} screenshot={autoScreenshotPath}");
+			return;
 		}
 
 		if (!exerciseAllProfiles
@@ -47,11 +58,219 @@ internal sealed partial class ManifoldCadApplication
 
 		Console.WriteLine(
 			$"MANIFOLD_CAD_AUTO_OK renderer={window.Graphics.Capabilities.Renderer} "
-			+ $"fishUiInput=enabled vertices=exact-runner visibleSamples={autoVisibleSamples} "
+			+ $"fishUiInput=enabled vertices={(autoDraw ? "draft" : "exact-runner")} visibleSamples={autoVisibleSamples} "
 			+ $"frames={autoRenderedFrames} "
 			+ $"mateCandidates={viewport.MateCandidateCount} "
 			+ $"screenshot={autoScreenshotPath}"
 		);
+	}
+
+	private void CheckFlangePreviews()
+	{
+		foreach (var runner in project.Runners)
+		{
+			var result = evaluations[runner.Id];
+			var loft = result.Chain.Features[0];
+			var center = loft.EntryFrame.Origin.ToVector3();
+			var mesh = viewport.PreviewMesh([result]);
+			var radii = mesh.Vertices.Take(PortOutline.Sides)
+				.Select(v => Vector3.Distance(center, new Vector3(v.X, v.Y, v.Z))).ToArray();
+			if (mesh.Faces[0].IndexCount != PortOutline.Sides * 6 || radii.Max() - radii.Min() < 5)
+				throw new InvalidOperationException($"Missing slotted inlet for {runner.Name}.");
+		}
+	}
+
+	private void CheckCurveEditing(CadRect bounds)
+	{
+		Directory.CreateDirectory("artifacts");
+		Activate("Select");
+		CheckFlangePreviews();
+		var draftPath = Path.GetFullPath("artifacts/flange-preview.fgcad");
+		SaveDraft(draftPath);
+		if (ui.Error) throw new InvalidOperationException(ui.Status);
+		OpenProject(draftPath);
+		if (ui.Error) throw new InvalidOperationException(ui.Status);
+		CheckFlangePreviews();
+		viewport.SetOrbit(-40, 20, false);
+		Render(0, 0, "artifacts/flange-preview.png");
+		viewport.SetOrbit(35, 24, false);
+		EnsureExactSnapshotCurrent();
+		viewport.Fit();
+		viewport.VisiblePorts(bounds);
+		Activate("Curve Edit");
+		if (viewport.CurveCount != 4 || viewport.FreeEndCount != 4)
+			throw new InvalidOperationException("Expected four editable paths after rebuilding.");
+		foreach (var runner in project.Runners)
+		{
+			var frame = evaluations[runner.Id].Chain.EndFrame;
+			var p = viewport.Project(frame.Origin);
+			Vector2 end = new(p.X, p.Y);
+			Vector2 marker = end + new Vector2(21, 21);
+			if (viewport.PickCurve(end) is not { Handle: RunnerPathPointKind.End } handle || handle.Runner != runner.Id)
+				throw new InvalidOperationException("Could not select the rebuilt endpoint.");
+			SelectCurveHit(handle, end, end);
+			if (viewport.Dragging?.NodeId != handle.Node) throw new InvalidOperationException("Failed to start dragging.");
+			viewport.Dragging.MoveWorldPoint(RunnerPathPointKind.End,frame.Origin+frame.Tangent*25);
+			var dragged = CurrentLength(runner);
+			if (!dragged.Estimated || Math.Abs(dragged.Millimetres-evaluations[runner.Id].LengthMillimetres) < 1)
+				throw new InvalidOperationException("Dragging an endpoint did not update its total.");
+			viewport.CancelBezierDraft();
+			if (viewport.PickCurve(marker) is not { Extend: true } hit || hit.Runner != runner.Id)
+				throw new InvalidOperationException("Missing free-end marker.");
+			int count = runner.Graph.Nodes.Count;
+			SelectCurveHit(hit, marker, marker);
+			double committed = evaluations[runner.Id].LengthMillimetres;
+			builder.Draft.Points.Add(frame.TransformLocalPoint(new(85, 0, 0)));
+			builder.Draft.Cursor = frame.TransformLocalPoint(new(125, 0, 0));
+			builder.Draft.Smooth(true);
+			var live = CurrentLength(runner);
+			if (!live.Estimated || Math.Abs(live.Millimetres-committed-125) > 0.01)
+				throw new InvalidOperationException("Extension length must include the cursor and placed points once.");
+			CancelExtension();
+			if (runner.Graph.Nodes.Count != count || !runner.ExactBuild.IsCurrent || CurrentLength(runner).Millimetres != committed)
+				throw new InvalidOperationException("Cancellation modified the runner.");
+			SelectCurveHit(hit, marker, marker);
+			// Include a turn that needs longer handles and verify the resulting solid on rebuild.
+			var target = frame.TransformLocalPoint(runner == project.Runners[0] ? new(18, 119, 0) : new(85, 0, 0));
+			builder.Draft.Points.Add(target);
+			FinishExtension();
+			WaitForRegeneration();
+			if (runner.Graph.Nodes.Count != count + 1 || runner.ExactBuild.IsCurrent ||
+				(evaluations[runner.Id].Chain.EndFrame.Origin - target).Length > 1e-5)
+				throw new InvalidOperationException("Extension was not evaluated as a draft.");
+		}
+		CheckInvalidCurveRecovery();
+		// Exercise hit testing on a curve, away from its endpoints and tangent handles.
+		var terminal = evaluation.Chain.Features[^1];
+		var middle = viewport.Project(CubicSpan.From(terminal).At(0.5));
+		var local = new Vector2(middle.X, middle.Y);
+		if (viewport.PickCurve(local) is not { Extend: false, Handle: null } segment || segment.Node != terminal.NodeId)
+			throw new InvalidOperationException("Centerline picking failed.");
+		SelectCurveHit(segment, local, local);
+		SelectCurveHit(segment, local, local);
+		WaitForRegeneration();
+		if (evaluation.Chain.Features.Count != 5) throw new InvalidOperationException("Curve split failed.");
+		EditWaypoint(nodeCanvas.SelectedNode, false);
+		WaitForRegeneration();
+		if (evaluation.Chain.Features.Count != 4) throw new InvalidOperationException("Endpoint merge failed.");
+		var projected = viewport.Project(evaluation.Chain.EndFrame.Origin);
+		local = new Vector2(projected.X, projected.Y);
+		SelectCurveHit(viewport.PickCurve(local).Value, local, local);
+		viewport.UpdateBezierDrag(bounds, local + new Vector2(3, 5));
+		if (viewport.Dragging?.IsDirty != true) throw new InvalidOperationException("Handle did not move.");
+		var moved = viewport.Dragging.End;
+		viewport.CompleteBezierDrag();
+		WaitForRegeneration();
+		if ((evaluation.Chain.EndFrame.Origin - moved).Length > 1e-5)
+			throw new InvalidOperationException("Handle movement was not committed.");
+		var selected = nodeCanvas.SelectedNode.Id;
+		RequestExactRebuild();
+		WaitForRegeneration();
+		if (builder.Tool != BuildTool.CurveEdit || nodeCanvas.SelectedNode?.Id != selected ||
+			project.Runners.Any(r => !r.ExactBuild.IsCurrent)) throw new InvalidOperationException("Rebuild lost curve selection.");
+		viewport.Fit();
+		Directory.CreateDirectory("artifacts");
+		string archive = Path.GetFullPath("artifacts/builder-curves.fgcad");
+		SaveArchive(archive);
+		OpenProject(archive);
+		if (ui.Error || viewport.FreeEndCount != 4 || evaluations.Values.Any(e => e.Chain.Features.Count != 4))
+			throw new InvalidOperationException("Reopening lost extended curves.");
+		Activate("Select");
+		Activate("Curve Edit");
+		CheckSectionDeletion(bounds);
+		OpenProject(archive);
+		if (ui.Error) throw new InvalidOperationException(ui.Status);
+		Activate("Select");
+		Activate("Curve Edit");
+		Console.WriteLine("CURVE_EDIT_OK extended=4 reopened=4");
+	}
+
+	private void CheckSectionDeletion(CadRect bounds)
+	{
+		var runner = ActiveRunner;
+		var features = evaluation.Chain.Features;
+		var tail = features[^1];
+		var previous = features[^2];
+		nodeCanvas.SelectBySource(tail.NodeId, runner.Graph);
+		var draft = BezierDraftState.Create(viewport.DisplayedCurveOverlay);
+		draft.MoveWorldPoint(RunnerPathPointKind.Control2, tail.EntryFrame.TransformLocalPoint(new(-90,35,0)));
+		CommitBezierDraft(draft);
+		WaitForRegeneration();
+		if (evaluation.Success || evaluation.EditFeatures?.Count != features.Count)
+			throw new InvalidOperationException("Expected an editable invalid end section.");
+
+		nodeCanvas.ClearSelection();
+		viewport.VisiblePorts(bounds);
+		var end = viewport.Project(tail.ExitFrame.Origin);
+		var local = new Vector2(end.X, end.Y);
+		if (viewport.PickCurve(local) is not { Handle: RunnerPathPointKind.End } hit || hit.Node != tail.NodeId)
+			throw new InvalidOperationException("Cannot select the invalid end.");
+		SelectCurveHit(hit, local, local);
+		viewport.CompleteBezierDrag();
+		LayoutHud();
+		if (!buttons.Any(b => b.Name == "Delete section")) throw new InvalidOperationException("Missing section delete action.");
+		Render(0,0,"artifacts/section-selected.png");
+		Activate("Delete section");
+		WaitForRegeneration();
+		if (!evaluation.Success || runnerBuildErrors.ContainsKey(runner.Id) || nodeCanvas.SelectedNode != null ||
+			evaluation.Chain.Features.Count != features.Count - 1 || viewport.FreeEndCount != 4 ||
+			(evaluation.Chain.EndFrame.Origin - previous.ExitFrame.Origin).Length > 1e-5 ||
+			runner.Graph.Nodes.Any(n => n.Id == tail.NodeId) ||
+			project.Runners.Where(r => r != runner).Any(r => evaluations[r.Id].Chain.Features.Count != 4))
+			throw new InvalidOperationException("Deleting an invalid section did not restore the previous end. " + ui.Status);
+		Render(0,0,"artifacts/section-deleted.png");
+		var saved = Path.GetFullPath("artifacts/section-deleted.fgcad");
+		SaveDraft(saved);
+		if (ui.Error) throw new InvalidOperationException(ui.Status);
+		OpenProject(saved);
+		if (ui.Error || evaluations[runner.Id].Chain.Features.Count != features.Count - 1)
+			throw new InvalidOperationException("Section deletion was lost on reopen.");
+		Console.WriteLine("CURVE_DELETE_OK invalid-tail=removed remaining=3 reopened=3");
+	}
+
+	private void CheckInvalidCurveRecovery()
+	{
+		var runner = ActiveRunner;
+		var original = evaluation.Chain.Features.First(f => f.Kind == RunnerFeatureKind.CubicBezier);
+		var rejected = original.EntryFrame.TransformLocalPoint(new(-90, 35, 0));
+		nodeCanvas.SelectBySource(original.NodeId, runner.Graph);
+		var draft = BezierDraftState.Create(viewport.DisplayedCurveOverlay);
+		draft.MoveWorldPoint(RunnerPathPointKind.Control2, rejected);
+		CommitBezierDraft(draft);
+		WaitForRegeneration();
+		if (evaluation.Success || evaluation.Chain != null || !runnerBuildErrors.ContainsKey(runner.Id))
+			throw new InvalidOperationException("The invalid curve must fail geometry validation.");
+		if (CanExportProject(project, evaluations, runnerBuildErrors))
+			throw new InvalidOperationException("Invalid control geometry was eligible for export.");
+		Directory.CreateDirectory("artifacts");
+		if (CurrentLength(runner) is not { Invalid: true, Estimated: true, Available: true })
+			throw new InvalidOperationException("The invalid curve lost its estimated length.");
+		Render(0, 0, "artifacts/invalid-curve.png");
+		var archive = Path.GetFullPath("artifacts/invalid-curve.fgcad");
+		SaveDraft(archive);
+		if (ui.Error) throw new InvalidOperationException(ui.Status);
+		OpenProject(archive);
+		if (ui.Error || evaluation.Success || evaluation.EditFeatures?.Count != 4)
+			throw new InvalidOperationException("Reopening lost the editable draft.");
+		Activate("Select");
+		Activate("Curve Edit");
+		nodeCanvas.ClearSelection();
+		var screen = viewport.Project(rejected);
+		var local = new Vector2(screen.X, screen.Y);
+		if (viewport.CurveCount != 4 || viewport.FreeEndCount != 3 ||
+			viewport.PickCurve(local) is not { Handle: RunnerPathPointKind.Control2 } hit || hit.Node != original.NodeId)
+			throw new InvalidOperationException("The rejected control point disappeared.");
+		SelectCurveHit(hit, local, local);
+		if (viewport.DisplayedCurveOverlay?.IsInvalid != true || viewport.Dragging == null ||
+			(viewport.Dragging.Control2 - rejected).Length > 1e-5)
+			throw new InvalidOperationException("The invalid curve could not be edited at its rejected position.");
+		viewport.Dragging.MoveWorldPoint(RunnerPathPointKind.Control2, original.Control2);
+		viewport.CompleteBezierDrag();
+		WaitForRegeneration();
+		if (!evaluation.Success || runnerBuildErrors.ContainsKey(runner.Id) || viewport.FreeEndCount != 4 ||
+			viewport.DisplayedCurveOverlay?.IsInvalid != false)
+			throw new InvalidOperationException("Correcting the curve did not restore the runner.");
+		Console.WriteLine("CURVE_RECOVERY_OK");
 	}
 
 	private int CountVisibleSamples()
@@ -79,7 +298,8 @@ internal sealed partial class ManifoldCadApplication
 		bool exerciseAllProfiles = !string.IsNullOrWhiteSpace(
 			Environment.GetEnvironmentVariable("FISHGFX_MANIFOLD_AUTO_ALL_PROFILES"));
 		CadPart part = project.AddPart("Automated flange fixture");
-		string stepPath = Environment.GetEnvironmentVariable("FISHGFX_MANIFOLD_AUTO_STEP");
+		string stepPath = Environment.GetEnvironmentVariable("FISHGFX_MANIFOLD_AUTO_STEP")
+			?? (benchmark ? Path.GetFullPath("data/corsa_flange.step") : null);
 		NativeTopologyDescriptor[] automaticCandidates = null;
 		part.Transform = string.IsNullOrWhiteSpace(stepPath)
 			? new CadTransform(new CadPoint3(15, -8, 4), CadQuaternion.Identity)
@@ -127,7 +347,7 @@ internal sealed partial class ManifoldCadApplication
 		CadRunner runner = project.AddRunner(mate.Id);
 		RunnerNode automaticTail = runner.Graph.Nodes.Last(node => node.DefinitionId == RunnerNodes.Straight);
 		RunnerNode automaticSelectedNode = automaticTail;
-		if (!defaultRunnerOnly)
+		if (!defaultRunnerOnly && !benchmark)
 		{
 			RunnerNode automaticOutput = runner.Graph.Nodes.Single(
 				node => node.DefinitionId == RunnerNodes.RunnerOutput);
@@ -173,7 +393,7 @@ internal sealed partial class ManifoldCadApplication
 
 		int automaticRunnerLimit = exerciseAllProfiles
 			? automaticCandidates?.Length ?? 0
-			: defaultRunnerOnly ? 1 : 8;
+			: defaultRunnerOnly ? 1 : benchmark ? 4 : 8;
 		for (int candidateIndex = 1;
 			candidateIndex < Math.Min(automaticCandidates?.Length ?? 0, automaticRunnerLimit);
 			candidateIndex++)
@@ -233,7 +453,7 @@ internal sealed partial class ManifoldCadApplication
 				Environment.GetEnvironmentVariable("FISHGFX_MANIFOLD_AUTO_COLLECTOR_COUNT"),
 				out int requestedCollectorMemberCount)
 					? Math.Clamp(requestedCollectorMemberCount, 2, project.Runners.Count)
-					: 2;
+					: benchmark ? project.Runners.Count : 2;
 			Guid[] collectorMembers = project.Runners
 				.Take(collectorMemberCount)
 				.Select(item => item.Id)
@@ -244,7 +464,7 @@ internal sealed partial class ManifoldCadApplication
 			{
 				"CIRCULAR" or "RADIAL" => CollectorLayoutPreset.Radial,
 				"STAGGERED" => CollectorLayoutPreset.Staggered,
-				_ => CollectorLayoutPreset.Row,
+				_ => benchmark ? CollectorLayoutPreset.Radial : CollectorLayoutPreset.Row,
 			};
 			if (!project.TryCreateCollectorSystem(
 				collectorMembers,
@@ -373,7 +593,7 @@ internal sealed partial class ManifoldCadApplication
 			}
 		}
 
-		if (!exerciseAllProfiles
+		if (!benchmark && !exerciseAllProfiles
 			&& !string.IsNullOrWhiteSpace(stepPath)
 			&& !viewport.TryCapturePickingRayToVisibleCandidate(CadLayout.Viewport(window.Width, window.Height)))
 		{

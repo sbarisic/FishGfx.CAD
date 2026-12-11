@@ -1,7 +1,28 @@
 namespace FishGfx.Cad;
 
+public enum ReferenceDisplay { Ghost, Solid, XRay }
+public enum ReferenceQuality { Adaptive, Interactive, Medium, High }
+
+public sealed record ReferenceMeshState
+{
+	public string SourcePath { get; set; } = "";
+	public string RelativePath { get; set; } = "";
+	// World position of the source bounding box center, in millimeters.
+	public CadPoint3 Position { get; set; }
+	public CadQuaternion Rotation { get; set; } = new(0, 0, 0, 1);
+	public double Scale { get; set; } = 1;
+	public bool Calibrated { get; set; }
+	public bool Visible { get; set; } = true;
+	public bool Locked { get; set; } = true;
+	public ReferenceDisplay Display { get; set; }
+	public ReferenceQuality Quality { get; set; }
+	public float Opacity { get; set; } = 0.4f;
+}
+
 public sealed class ManifoldViewState
 {
+	public ReferenceMeshState Reference { get; set; }
+
 	public CadPoint3 CameraTarget { get; set; }
 
 	public double CameraDistance { get; set; } = 500;

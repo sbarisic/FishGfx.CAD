@@ -221,7 +221,7 @@ public sealed class CadExactBuildState
 
 public static class CadBuildCompatibility
 {
-	public const uint NativeAbiVersion = 12;
+	public const uint NativeAbiVersion = 14;
 	public const string BuilderVersion = "runner-sew-2.runner-gas-1.collector-sew-6.collector-gas-5.collector-branch-solver-1.transactional-publish-1.gas-package-1.face-provenance-1";
 	public const string OcctVersion = "8.0.0";
 	public const int SewingPolicyVersion = 3;
@@ -278,6 +278,13 @@ public static class CadGeometryDependencyHash
 		Append(value, system.OutletFrame);
 		Append(value, system.OutletProfile.OuterDiameterMillimetres);
 		Append(value, system.OutletProfile.WallThicknessMillimetres);
+		if (system.CompactRadial)
+		{
+			Append(value, system.HasG25 ? "compact-g25-2" : "compact-radial-1");
+			Append(value, system.AutoLength ? 1 : 0);
+			Append(value, system.MergeLength);
+			Append(value, system.InletClearance);
+		}
 		Append(value, system.OverlapLength);
 		Append(value, system.OutletTransitionSetback);
 		Append(value, system.BranchEndHandleLength);

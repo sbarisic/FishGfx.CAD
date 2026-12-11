@@ -6,6 +6,23 @@ namespace FishGfx.ManifoldCad;
 
 internal sealed partial class CadUi
 {
+	private readonly DropDown outletSelector = new()
+	{
+		Position = new Vector2(16, 334), Size = new Vector2(276, 28), Visible = false
+	};
+	internal event Action<CollectorOutletKind> CollectorOutletChanged;
+
+	private void CreateOutletSelector()
+	{
+		outletSelector.AddItem(new DropDownItem("G25-550 V-band", CollectorOutletKind.GarrettG25));
+		outletSelector.AddItem(new DropDownItem("Plain - combined area", CollectorOutletKind.Plain));
+		outletSelector.OnItemSelected += (_, item) =>
+		{
+			if (!synchronizing) CollectorOutletChanged?.Invoke((CollectorOutletKind)item.UserData);
+		};
+		inspectorPanel.AddChild(outletSelector);
+	}
+
 	internal void SetCollector(
 		CadCollectorSystem system,
 		CadCollectorInlet inlet,
@@ -15,6 +32,7 @@ internal sealed partial class CadUi
 	{
 		synchronizing = true;
 		collectorEditing = true;
+		Placement(true);
 		inspectorTitle.Text = inlet == null
 			? $"COLLECTOR: {system.Name}"
 			: $"INLET: {inlet.Name}";
@@ -24,7 +42,30 @@ internal sealed partial class CadUi
 		rotation[0].Value = (float)eulerDegrees.X;
 		rotation[1].Value = (float)eulerDegrees.Y;
 		rotation[2].Value = (float)eulerDegrees.Z;
-		(string Label, double Value)[] fields = inlet == null
+		if (system.CompactRadial)
+		{
+			outletSelector.Visible = true;
+			outletSelector.SelectIndex(system.HasG25 ? 0 : 1);
+			inspectorPanel.Size = new(CadLayout.RightWidth, 708);
+			for (int i = 0; i < parameters.Length; ++i)
+			{
+				parameterLabels[i].Position = new Vector2(16,368+i*55);
+				parameters[i].Position = new Vector2(16,393+i*55);
+			}
+		}
+		double id = system.OutletBore;
+		(string Label, double Value)[] fields = system.CompactRadial
+			? new[]
+			{
+				($"Length mm (0 = Auto {system.OutletProfile.OuterDiameterMillimetres:0.#})", system.AutoLength ? 0 : system.MergeLength),
+				("Inlet clearance mm", system.InletClearance),
+				(system.HasG25 ? "Merge wall mm" : "Outlet wall mm", system.OutletProfile.WallThicknessMillimetres),
+				("Outlet ID mm", id),
+				(system.HasG25 ? "Flange OD mm" : "Outlet OD mm", system.HasG25 ? G25Flange.Diameter : system.OutletProfile.OuterDiameterMillimetres),
+				(system.HasG25 ? $"Area mm2  {system.InletArea:0} > {system.OutletArea:0}   Change %" : "Total inlet area mm2",
+					system.HasG25 ? 100*(system.OutletArea/system.InletArea-1) : system.InletArea),
+			}
+			: inlet == null
 			? new[]
 			{
 				("End handle target mm", system.BranchEndHandleLength),
@@ -42,7 +83,7 @@ internal sealed partial class CadUi
 			bool visible = index < fields.Length;
 			parameterLabels[index].Visible = visible;
 			parameters[index].Visible = visible;
-			parameters[index].Disabled = visible && inlet == null && index == 2;
+			parameters[index].Disabled = visible && (system.CompactRadial ? index >= 3 : inlet == null && index == 2);
 			if (visible)
 			{
 				parameterLabels[index].Text = fields[index].Label;
@@ -123,5 +164,6 @@ internal sealed partial class CadUi
 		};
 		dialog.AddChild(cancel);
 		ui.AddControl(dialog);
+		ui.SetModalControl(dialog);
 	}
 }

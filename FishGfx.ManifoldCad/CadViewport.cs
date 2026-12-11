@@ -107,6 +107,7 @@ internal sealed partial class CadViewport : IDisposable
 		items.Clear();
 		mates.Clear();
 		mateCandidates.Clear();
+		ports.Clear();
 		collectorGlyphs.Clear();
 		collectorDraftCurves.Clear();
 		ClearCollectorDraftMeshes();
@@ -171,6 +172,7 @@ internal sealed partial class CadViewport : IDisposable
 		}
 		collectorDraftCurves.Clear();
 		ClearCollectorDraftMeshes();
+		if (system.CompactRadial && !invalid) return;
 		bool hasInvalidBranch = invalid;
 		collectorDraftStale = stale;
 		CadFrame outlet = inletId.HasValue ? system.OutletFrame : frame;
@@ -197,6 +199,7 @@ internal sealed partial class CadViewport : IDisposable
 					);
 				}
 			}
+			if (system.CompactRadial) continue;
 			CadFrame inletFrame = inlet.Id == inletId ? frame : system.GetWorldInletFrame(inlet);
 			CadCollectorBranchPath path = branchPaths != null
 				&& branchPaths.TryGetValue(inlet.Id, out CadCollectorBranchPath draftPath)
@@ -247,6 +250,12 @@ internal sealed partial class CadViewport : IDisposable
 	{
 		SceneItem existing = items.FirstOrDefault(item => item.PartId == partId
 			&& item.RunnerId == runnerId && item.IsRunner == runner);
+		if (existing != null && Selection.PartId == partId && Selection.RunnerId == runnerId)
+		{
+			selectedFaceMesh?.Dispose();
+			selectedFaceMesh = null;
+			Selection = default;
+		}
 		existing?.Dispose();
 		items.Remove(existing);
 		Mesh3D mesh = graphics.CreateMesh3D(BufferUsage.Dynamic);
@@ -265,6 +274,7 @@ internal sealed partial class CadViewport : IDisposable
 
 	internal void SetActiveRunner(Guid? runnerId)
 	{
+		if (activeRunnerId == runnerId) return;
 		activeRunnerId = runnerId;
 		foreach (SceneItem item in items.Where(item => item.IsRunner))
 		{
@@ -274,6 +284,12 @@ internal sealed partial class CadViewport : IDisposable
 
 	internal void RemoveRunner(Guid runnerId)
 	{
+		if (Selection.RunnerId == runnerId)
+		{
+			selectedFaceMesh?.Dispose();
+			selectedFaceMesh = null;
+			Selection = default;
+		}
 		foreach (SceneItem item in items.Where(item => item.RunnerId == runnerId).ToArray())
 		{
 			item.Dispose();
@@ -295,6 +311,9 @@ internal sealed partial class CadViewport : IDisposable
 	internal void SetMates(ManifoldProject project)
 	{
 		mates.Clear();
+		foreach (var port in ports)
+			port.Occupied = project.Mates.Any(m => m.Topology == port.Descriptor.Topology &&
+				project.Runners.Any(r => r.StartMateId == m.Id));
 
 		foreach (CadMate mate in project.Mates.Where(mate => mate.IsResolved))
 		{
@@ -360,6 +379,7 @@ internal sealed partial class CadViewport : IDisposable
 	{
 		ArgumentNullException.ThrowIfNull(part);
 		ArgumentNullException.ThrowIfNull(topology);
+		CachePorts(part, topology);
 		mateCandidates.RemoveAll(candidate => candidate.PartId == part.Id);
 
 		foreach (NativeTopologyDescriptor descriptor in topology.Where(item =>
@@ -394,12 +414,15 @@ internal sealed partial class CadViewport : IDisposable
 		}
 	}
 
-	internal void Update(CadRect bounds, InputManager input, Vector2 mouse, float deltaTime)
+	internal void Update(CadRect bounds, InputManager input, Vector2 mouse, float deltaTime, bool blocked = false)
 	{
 		Vector2 delta = mouse - previousMouse;
 		previousMouse = mouse;
-		bool inside = bounds.Contains(mouse);
+		bool inside = !blocked && bounds.Contains(mouse);
 		ConfigureCamera(Math.Max(1, (int)bounds.Width), Math.Max(1, (int)bounds.Height));
+		if (Reference != null && (scrollDelta != 0 || input.IsMouseButtonDown(MouseButton.Left)
+			|| input.IsMouseButtonDown(MouseButton.Right) || input.IsMouseButtonDown(MouseButton.Middle)))
+			Reference.Motion();
 		UpdateIm3d(bounds, input, mouse, deltaTime, inside);
 
 		if (activeBezierHandle.HasValue && input.IsMouseButtonDown(MouseButton.Left))
@@ -441,6 +464,8 @@ internal sealed partial class CadViewport : IDisposable
 			scrollDelta = 0;
 		}
 
+		if (EditingScan || Builder.Tool is BuildTool.Runner or BuildTool.Collector or BuildTool.CurveEdit) return;
+
 		if (input.WasMouseButtonPressed(MouseButton.Left))
 		{
 			PickContext context = CreatePickContext(bounds, mouse);
@@ -450,10 +475,9 @@ internal sealed partial class CadViewport : IDisposable
 				return;
 			}
 
-			if (TryBeginBezierHandle(context)
-				|| TryPickCollectorGlyph(context)
-				|| TryPickMateGlyph(context)
-				|| TryPickMateCandidate(context))
+			if ((Builder.Tool == BuildTool.Select && TryBeginBezierHandle(context))
+				|| (Builder.Tool == BuildTool.Move && TryPickCollectorGlyph(context))
+				|| (Builder.ModelOpen && (TryPickMateGlyph(context) || TryPickMateCandidate(context))))
 			{
 				return;
 			}
@@ -474,6 +498,7 @@ internal sealed partial class CadViewport : IDisposable
 
 		im3dLifecycle.SuppressRelease(activeId);
 		im3dContext.QueueInteractionReset();
+		if (EditingScan) return true;
 		if (activeId == activeIm3dBezierId)
 		{
 			BezierDraftCancelled?.Invoke();
@@ -491,6 +516,7 @@ internal sealed partial class CadViewport : IDisposable
 	{
 		if (items.Count == 0)
 		{
+			if (Reference is { Usable: true, State.Visible: true }) { FitScan(); return; }
 			focus = Vector3.Zero;
 			distance = 450;
 			return;

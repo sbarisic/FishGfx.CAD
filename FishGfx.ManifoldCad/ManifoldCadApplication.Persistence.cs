@@ -28,6 +28,8 @@ internal sealed partial class ManifoldCadApplication
 
 	private void SaveArchive(string path, bool draft = false)
 	{
+		if (project.View.Reference is { } reference && !string.IsNullOrEmpty(reference.SourcePath))
+			reference.RelativePath = Path.GetRelativePath(Path.GetDirectoryName(Path.GetFullPath(path)), reference.SourcePath);
 		viewport.CaptureView(project.View);
 		nodeCanvas.CaptureView(project.View);
 		string temporary = Path.Combine(Path.GetTempPath(), $"fishgfx-{Guid.NewGuid():N}.xbf");
@@ -65,6 +67,8 @@ internal sealed partial class ManifoldCadApplication
 				File.Delete(temporary);
 			}
 
+			RemoveScan();
+			ui.ShowReference(false);
 			viewport.ClearScene();
 			evaluations.Clear();
 			ClearCollectorRunnerGeometry();
@@ -137,6 +141,19 @@ internal sealed partial class ManifoldCadApplication
 				}
 			}
 			RestoreArchivedEvaluations();
+			foreach (var runner in project.Runners)
+			{
+				if (!runner.ExactBuild.IsCurrent && project.GetEndpointConstraint(runner) == null &&
+					evaluations.TryGetValue(runner.Id, out var restored) && restored.Success)
+					viewport.AddOrReplace(null, runner.Id, viewport.PreviewMesh([restored]), true, true);
+			}
+			foreach (var system in project.CollectorSystems.Where(s => !s.ExactBuild.IsCurrent))
+			{
+				var members = system.Inlets.Select(i => evaluations.GetValueOrDefault(i.Binding.RunnerId)).ToArray();
+				if (!members.All(e => e?.Success == true)) continue;
+				foreach (var result in members) viewport.RemoveRunner(result.RunnerId);
+				viewport.AddOrReplace(null, system.Id, viewport.PreviewMesh(members, system), true, true);
+			}
 
 			viewport.SetActiveRunner(ActiveRunner?.Id);
 			viewport.RestoreView(project.View);
@@ -145,6 +162,7 @@ internal sealed partial class ManifoldCadApplication
 			ui.SetStatus(package.ExactGeometryFresh
 				? $"Opened {Path.GetFileName(path)} with current archived exact geometry."
 				: $"Opened {Path.GetFileName(path)}; archived exact geometry is stale.");
+			RestoreScan(path);
 		});
 	}
 

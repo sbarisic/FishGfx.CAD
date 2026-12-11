@@ -25,47 +25,12 @@ public sealed partial class CollectorSystemTransaction
 
 	private void SeedTerminalHandles(
 		CadCollectorSystem system,
-		IReadOnlyDictionary<Guid, RunnerEvaluationResult> authoritativeEvaluations,
-		bool ensureCurvatureClearance = false
+		IReadOnlyDictionary<Guid, RunnerEvaluationResult> authoritativeEvaluations
 	)
 	{
 		if (authoritativeEvaluations == null)
 		{
 			return;
-		}
-		for (int attempt = 0; ensureCurvatureClearance && attempt < 12; attempt++)
-		{
-			bool hasInsufficientClearance = false;
-			foreach (CadCollectorInlet inlet in system.Inlets)
-			{
-				if (!TryGetTerminalFrames(
-					system,
-					inlet,
-					authoritativeEvaluations,
-					out CadFrame entryFrame,
-					out CadFrame target,
-					out RunnerSectionProfile profile
-				))
-				{
-					continue;
-				}
-				var handleSeed = SeedBezierHandles(entryFrame, target);
-				double minimumRadius = handleSeed.MinimumRadius;
-				if (minimumRadius < profile.ApproximateOuterRadiusMillimetres * 1.5)
-				{
-					hasInsufficientClearance = true;
-					break;
-				}
-			}
-			if (!hasInsufficientClearance)
-			{
-				break;
-			}
-			system.OutletFrame = new CadFrame(
-				system.OutletFrame.Origin + system.OutletFrame.Tangent * 25,
-				system.OutletFrame.Tangent,
-				system.OutletFrame.Normal
-			);
 		}
 		foreach (CadCollectorInlet inlet in system.Inlets)
 		{
@@ -131,7 +96,7 @@ public sealed partial class CollectorSystemTransaction
 		return true;
 	}
 
-	private static (double Start, double End, double MinimumRadius) SeedBezierHandles(
+	internal static (double Start, double End, double MinimumRadius) SeedBezierHandles(
 		CadFrame entry,
 		CadFrame target
 	)
@@ -323,19 +288,9 @@ public sealed partial class CollectorSystemTransaction
 	private static void ApplyPreset(CadCollectorSystem system, CollectorLayoutPreset preset)
 	{
 		int count = system.Inlets.Count;
-		double minimumInletX = system.BranchEndHandleLength * 1.5;
-		double circularRingRadius = CircularRingRadius(system, count);
-		double[] circularAngles = Enumerable.Range(0, count)
-			.Select(index => 2 * Math.PI * index / count)
-			.OrderBy(angle => Math.Cos(angle))
-			.ThenBy(angle => Math.Sin(angle))
-			.ToArray();
-		double inletX = -Math.Max(
-			minimumInletX,
-			preset == CollectorLayoutPreset.Radial
-				? circularRingRadius * 0.75
-				: 0
-		);
+		system.CompactRadial = false;
+		system.OutletKind = CollectorOutletKind.Plain;
+		double inletX = -system.BranchEndHandleLength * 1.5;
 		for (int index = 0; index < count; index++)
 		{
 			double centered = index - (count - 1) * 0.5;
@@ -344,16 +299,6 @@ public sealed partial class CollectorSystemTransaction
 			CadPoint3 normal;
 			switch (preset)
 			{
-				case CollectorLayoutPreset.Radial:
-					double angle = circularAngles[index];
-					origin = new CadPoint3(
-						inletX,
-						circularRingRadius * Math.Cos(angle),
-						circularRingRadius * Math.Sin(angle)
-					);
-					tangent = -origin;
-					normal = new CadPoint3(0, -Math.Sin(angle), Math.Cos(angle));
-					break;
 				case CollectorLayoutPreset.Staggered:
 					origin = new CadPoint3(
 						inletX + (index % 2) * 25,
@@ -374,34 +319,37 @@ public sealed partial class CollectorSystemTransaction
 					break;
 			}
 			system.Inlets[index].LocalFrame = new CadFrame(origin, tangent, normal);
-			system.Inlets[index].MergeStation = preset == CollectorLayoutPreset.Radial
-				? 0.5
-				: count == 2
-				? 0.5
-				: (index + 1d) / (count + 1d);
-			if (preset == CollectorLayoutPreset.Radial)
-			{
-				double chordLength = origin.Length;
-				system.Inlets[index].BranchStartHandleLength = Math.Clamp(
-					chordLength / 3,
-					10,
-					Math.Max(10, chordLength * 0.45)
-				);
-			}
+			system.Inlets[index].MergeStation = count == 2 ? 0.5 : (index + 1d) / (count + 1d);
 		}
 	}
 
-	private static double CircularRingRadius(CadCollectorSystem system, int inletCount)
+	private void PackRadial(CadCollectorSystem system, IReadOnlyDictionary<Guid, RunnerEvaluationResult> evaluations)
 	{
-		double nominalDiameter = system.OutletProfile.OuterDiameterMillimetres;
-		double minimumCentreSpacing = nominalDiameter + Math.Max(
-			8,
-			system.OutletProfile.WallThicknessMillimetres * 4
-		);
-		double spacingRadius = inletCount <= 1
-			? 0
-			: minimumCentreSpacing / (2 * Math.Sin(Math.PI / inletCount));
-		return Math.Max(nominalDiameter, spacingRadius);
+		var ids = system.Inlets.Select(i => i.Binding.RunnerId).ToArray();
+		var frames = ResolveRunnerEndFrames(ids, evaluations);
+		var mates = project.Mates.ToDictionary(m => m.Id);
+		var parts = project.Parts.ToDictionary(p => p.Id);
+		bool addedEnd = false;
+		var profiles = new List<RunnerSectionProfile>();
+		for (int i = 0; i < ids.Length; i++)
+		{
+			var runner = project.Runners.Single(r => r.Id == ids[i]);
+			if (evaluations?.TryGetValue(ids[i], out var result) == true && result.Success)
+			{
+				frames[i] = result.Chain.EndFrame;
+				profiles.Add(result.Chain.ActiveProfile);
+				addedEnd |= !result.Chain.Features.Any(f => f.NodeId == system.Inlets[i].Binding.TerminalBezierNodeId);
+			}
+			else
+			{
+				var plan = RunnerGraphPlanner.Plan(runner, mates, parts);
+				if (!plan.Success) throw new InvalidOperationException("Evaluate the runners before packing the collector.");
+				profiles.Add(plan.Features[^1].OutputProfile);
+				addedEnd |= plan.Features[^1].Kind != RunnerFeatureKind.CubicBezier;
+			}
+		}
+		if (!system.CompactRadial) system.OutletKind = CollectorOutletKind.GarrettG25;
+		CompactCollector.Pack(system, profiles, frames, addedEnd);
 	}
 
 	private bool IsRunnerBound(Guid runnerId)
@@ -430,6 +378,23 @@ public sealed partial class CollectorSystemTransaction
 		if (system.Inlets == null || system.Inlets.Count < 2)
 		{
 			error = "A collector system requires at least two inlets.";
+			return false;
+		}
+		if (!Enum.IsDefined(system.OutletKind) ||
+			system.OutletKind == CollectorOutletKind.GarrettG25 &&
+			(!system.CompactRadial || system.OutletTransitionSetback <= G25Flange.Back))
+		{
+			error = "The G25 flange needs a compact radial merge with room for its neck.";
+			return false;
+		}
+		if (system.CompactRadial && (!double.IsFinite(system.MergeLength)
+			|| system.MergeLength <= system.OutletTransitionSetback
+			|| !double.IsFinite(system.InletClearance) || system.InletClearance <= 0
+			|| !double.IsFinite(system.OutletProfile.InnerRadiusMillimetres)
+			|| system.OutletProfile.InnerRadiusMillimetres <= 0
+			|| system.OutletProfile.WallThicknessMillimetres <= 0))
+		{
+			error = "Check the compact collector length, clearance and outlet dimensions.";
 			return false;
 		}
 		if (!double.IsFinite(system.BranchEndHandleLength)
@@ -465,6 +430,13 @@ public sealed partial class CollectorSystemTransaction
 				|| inlet.ClockingTransitionLength <= 0)
 			{
 				error = $"Collector inlet '{inlet.Name}' has invalid dimensions or merge station.";
+				return false;
+			}
+			if (system.CompactRadial && (Math.Abs(inlet.LocalFrame.Origin.X + system.MergeLength) > 1e-6
+				|| inlet.LocalFrame.Tangent.X < 1 - 1e-7
+				|| (inlet.LocalFrame.Origin with { X = 0 }).LengthSquared < 1e-12))
+			{
+				error = "Compact inlets must lie on the same ring and face the outlet.";
 				return false;
 			}
 			CadFrame worldInlet;

@@ -60,6 +60,11 @@
 #include <BRepOffsetAPI_MakeOffset.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepPrimAPI_MakeRevol.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
+#include <Geom_BezierSurface.hxx>
+#include <NCollection_Array2.hxx>
 #include <BRepPrimAPI_MakeHalfSpace.hxx>
 #include <BRepTools.hxx>
 #include <BRepTools_ReShape.hxx>
@@ -206,6 +211,10 @@ struct topology_record
 	TopoDS_Shape shape;
 };
 
+// Separate document workers share the XCAF application, document registry
+// and STEP settings. Transfer scopes may release owners that call Close.
+static std::recursive_mutex xcaf_mutex;
+
 // Registered OCCT documents need Close in addition to releasing their handles.
 // Several parts from one archive share this owner.
 struct xcaf_document_owner
@@ -217,7 +226,11 @@ struct xcaf_document_owner
 	~xcaf_document_owner() noexcept
 	{
 		if (document.IsNull()) return;
-		try { XCAFApp_Application::GetApplication()->Close(document); }
+		try
+		{
+			std::lock_guard<std::recursive_mutex> lock(xcaf_mutex);
+			XCAFApp_Application::GetApplication()->Close(document);
+		}
 		catch (...) { append_native_log("error", "Failed to close an owned XCAF document."); }
 	}
 };
@@ -565,6 +578,7 @@ void rebuild_topology(part_record& part)
 
 void import_step(part_record& part, const std::string& path)
 {
+	std::lock_guard<std::recursive_mutex> lock(xcaf_mutex);
 	auto owner = std::make_shared<xcaf_document_owner>();
 	Handle(TDocStd_Document)& source = owner->document;
 	Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
@@ -1260,6 +1274,37 @@ fgcad_status not_found_guarded(action_type&& action)
 	});
 }
 
+void append_edge_polyline(
+	fgcad_tessellation& result,
+	const TopoDS_Edge& edge,
+	uint64_t topology_id,
+	fgcad_topology_kind kind)
+{
+	BRepAdaptor_Curve curve(edge);
+	double first = curve.FirstParameter();
+	double last = curve.LastParameter();
+
+	if (!std::isfinite(first) || !std::isfinite(last))
+	{
+		return;
+	}
+
+	fgcad_edge_range range{};
+	range.topology_id = topology_id;
+	range.kind = kind;
+	range.first_point = static_cast<uint32_t>(result.edge_points.size());
+	int samples = classify(edge) == FGCAD_TOPOLOGY_CIRCULAR_EDGE ? 65 : 17;
+
+	for (int index = 0; index < samples; ++index)
+	{
+		double parameter = first + (last - first) * index / (samples - 1);
+		result.edge_points.push_back(point(curve.Value(parameter)));
+	}
+
+	range.point_count = static_cast<uint32_t>(result.edge_points.size()) - range.first_point;
+	result.edges.push_back(range);
+}
+
 std::unique_ptr<fgcad_tessellation> tessellate(
 	const TopoDS_Shape& input,
 	double linear_deflection,
@@ -1358,29 +1403,7 @@ std::unique_ptr<fgcad_tessellation> tessellate(
 	for (TopExp_Explorer explorer(input, TopAbs_EDGE); explorer.More(); explorer.Next(), ++topology_id)
 	{
 		TopoDS_Edge edge = TopoDS::Edge(explorer.Current());
-		BRepAdaptor_Curve curve(edge);
-		double first = curve.FirstParameter();
-		double last = curve.LastParameter();
-
-		if (!std::isfinite(first) || !std::isfinite(last))
-		{
-			continue;
-		}
-
-		fgcad_edge_range range{};
-		range.topology_id = topology_id;
-		range.kind = classify(edge);
-		range.first_point = static_cast<uint32_t>(result->edge_points.size());
-		int samples = range.kind == FGCAD_TOPOLOGY_CIRCULAR_EDGE ? 65 : 17;
-
-		for (int index = 0; index < samples; ++index)
-		{
-			double parameter = first + (last - first) * index / (samples - 1);
-			result->edge_points.push_back(point(curve.Value(parameter)));
-		}
-
-		range.point_count = static_cast<uint32_t>(result->edge_points.size()) - range.first_point;
-		result->edges.push_back(range);
+		append_edge_polyline(*result, edge, topology_id, classify(edge));
 	}
 
 	Bnd_Box bounds;

@@ -104,9 +104,10 @@ internal sealed partial class ManifoldCadApplication
 				)
 				|| !IsPublished(runner.ExactBuild.Snapshot, expected))
 			{
-				throw new InvalidOperationException(
-					$"Runner '{runner.Name}' does not have current exact geometry."
-				);
+				string detail = runnerBuildErrors.GetValueOrDefault(runner.Id);
+				throw new InvalidOperationException(string.IsNullOrWhiteSpace(detail)
+					? $"Runner '{runner.Name}' does not have current exact geometry."
+					: $"{runner.Name}: {detail}");
 			}
 		}
 

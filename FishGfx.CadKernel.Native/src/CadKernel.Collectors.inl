@@ -192,6 +192,23 @@ fgcad_status fgcad_document_build_collector_system(
 			}
 			return result;
 		};
+		const bool flanged = system->flange_bore > 0;
+		// Match CompactCollector.JoinHandle. Both surfaces share a nonzero
+		// cross-section derivative at the join, including at the lobe valleys.
+		const double center_handle = flanged ? -0.4 * system->compact_ring_radius : 0;
+		const double radius_handle = flanged ? std::max(0.0, 4.0 - inlet_count) * 0.16 * system->compact_ring_radius : 0;
+		fgcad_frame gas_exit = system->outlet_frame;
+		if (flanged)
+		{
+			if (!(system->compact_ring_radius > 0 && system->flange_bore < system->flange_pilot
+				&& system->flange_pilot < system->flange_neck && system->flange_neck < system->flange_diameter
+				&& system->flange_projection > 0 && system->flange_apex > 0 && system->flange_apex < system->flange_shoulder
+				&& system->flange_shoulder < system->flange_back && system->flange_back < system->outlet_transition_setback
+				&& system->outlet_transition_setback < system->merge_length))
+				throw std::invalid_argument("Invalid flange profile or insufficient merge length.");
+			gas_exit.origin = point(point(gas_exit.origin).Translated(
+				gp_Vec(unit(gas_exit.tangent)) * system->flange_projection));
+		}
 		fgcad_collector_system_spec effective_system = *system;
 		double combined_member_gas_area = 0;
 		for (size_t index = 0; index < inlet_count; ++index)
@@ -221,16 +238,16 @@ fgcad_status fgcad_document_build_collector_system(
 		effective_system.outlet_profile.kind = FGCAD_PROFILE_CIRCULAR;
 		effective_system.outlet_profile.mate_id[0] = '\0';
 		effective_system.outlet_profile.outer_diameter = 2.0 * (
-			area_preserving_inner_radius + outlet_wall_thickness);
+			(flanged ? system->flange_bore / 2 : area_preserving_inner_radius) + outlet_wall_thickness);
 		effective_system.outlet_profile.wall_thickness = outlet_wall_thickness;
 		effective_system.outlet_profile.equivalent_radius = 0;
 		system = &effective_system;
 		append_native_log(
 			"collector",
-			"Area-preserving outlet: memberGasArea="
+			std::string(flanged ? "V-band outlet: memberGasArea=" : "Area-preserving outlet: memberGasArea=")
 				+ std::to_string(combined_member_gas_area)
 				+ "; innerDiameter="
-				+ std::to_string(area_preserving_inner_radius * 2.0)
+				+ std::to_string(radii(system->outlet_profile).second * 2.0)
 				+ "; outerDiameter="
 				+ std::to_string(system->outlet_profile.outer_diameter)
 				+ ".");
@@ -763,6 +780,12 @@ fgcad_status fgcad_document_build_collector_system(
 			const fgcad_collector_system_spec& right)
 		{
 			return same_frame(left.outlet_frame, right.outlet_frame)
+				&& left.flange_bore == right.flange_bore && left.flange_neck == right.flange_neck
+				&& left.flange_diameter == right.flange_diameter && left.flange_pilot == right.flange_pilot
+				&& left.flange_projection == right.flange_projection && left.flange_back == right.flange_back
+				&& left.flange_apex == right.flange_apex && left.flange_shoulder == right.flange_shoulder
+				&& left.compact_ring_radius == right.compact_ring_radius
+				&& left.compact_lobe_radius == right.compact_lobe_radius
 				&& left.branch_end_handle_length == right.branch_end_handle_length
 				&& left.overlap_length == right.overlap_length
 				&& left.outlet_transition_setback == right.outlet_transition_setback
@@ -858,7 +881,7 @@ fgcad_status fgcad_document_build_collector_system(
 		auto previous = document->collectors.find(system_id);
 		std::ostringstream assembly_key_stream;
 		assembly_key_stream << std::setprecision(17)
-			<< "abi=11;builder=runner-sew-2;runner-gas=1;collector-sew-6;collector-gas=5;collector-branch-solver-1;transactional-publish=1;occt=8.0.0;"
+			<< "abi=14;builder=runner-sew-2;runner-gas=1;collector-sew-6;collector-gas=5;collector-branch-solver-1;transactional-publish=1;occt=8.0.0;"
 			<< system->outlet_frame.origin.x << ','
 			<< system->outlet_frame.origin.y << ','
 			<< system->outlet_frame.origin.z << ','
@@ -868,6 +891,10 @@ fgcad_status fgcad_document_build_collector_system(
 			<< system->outlet_frame.normal.x << ','
 			<< system->outlet_frame.normal.y << ','
 			<< system->outlet_frame.normal.z << ';'
+			<< system->flange_bore << ';' << system->flange_neck << ';' << system->flange_diameter << ';'
+			<< system->flange_pilot << ';' << system->flange_projection << ';' << system->flange_back << ';'
+			<< system->flange_apex << ';' << system->flange_shoulder << ';'
+			<< system->compact_ring_radius << ';' << system->compact_lobe_radius << ';'
 			<< system->branch_end_handle_length << ';'
 			<< system->overlap_length << ';'
 			<< system->outlet_transition_setback << ';'
@@ -887,6 +914,10 @@ fgcad_status fgcad_document_build_collector_system(
 			<< system->outlet_frame.normal.x << ','
 			<< system->outlet_frame.normal.y << ','
 			<< system->outlet_frame.normal.z << ';'
+			<< system->flange_bore << ';' << system->flange_neck << ';' << system->flange_diameter << ';'
+			<< system->flange_pilot << ';' << system->flange_projection << ';' << system->flange_back << ';'
+			<< system->flange_apex << ';' << system->flange_shoulder << ';'
+			<< system->compact_ring_radius << ';' << system->compact_lobe_radius << ';'
 			<< system->branch_end_handle_length << ';'
 			<< system->overlap_length << ';'
 			<< system->outlet_transition_setback << ';'
@@ -1045,6 +1076,7 @@ fgcad_status fgcad_document_build_collector_system(
 		else
 		{
 
+		const bool compact = system->compact_ring_radius > 0;
 		gp_Pnt outlet_origin = point(system->outlet_frame.origin);
 		gp_Dir outlet_tangent = unit(system->outlet_frame.tangent);
 		std::vector<size_t> branch_order(inlet_count);
@@ -1270,7 +1302,15 @@ fgcad_status fgcad_document_build_collector_system(
 			}
 			auto evaluation_start = std::chrono::steady_clock::now();
 			fgcad_bezier_evaluation evaluation{};
-			try
+			if (compact)
+			{
+				if (inlet_tangent.Dot(outlet_tangent) < 1.0 - 1.0e-7
+					|| std::abs(gp_Vec(p0, outlet_origin).Dot(gp_Vec(outlet_tangent))
+						- system->merge_length) > 1.0e-5)
+					throw std::invalid_argument("Compact inlet planes must be parallel and equally spaced from the outlet.");
+				evaluation.exit_frame = system->outlet_frame;
+			}
+			else try
 			{
 				fgcad_frame entry_frame = inlet.frame;
 				for (const collector_branch_span& span : design_spans)
@@ -1297,22 +1337,65 @@ fgcad_status fgcad_document_build_collector_system(
 					std::chrono::steady_clock::now() - evaluation_start).count());
 
 			auto sweep_start = std::chrono::steady_clock::now();
-			collector_sweep_volume branch_outer_sweep = swept_volume(
-				inlet.frame,
-				sweep_spans,
-				inlet_faces.outer,
-				0
-			);
-			collector_sweep_volume branch_inner_sweep = swept_volume(
-				inlet.frame,
-				sweep_spans,
-				inlet_faces.inner,
-				interface_overlap
-			);
+			// Terminate all lobes on one plane. Fusing the gas volumes before
+			// cutting the wall removes the partitions as soon as the bores meet.
+			auto build_branch = [&](const TopoDS_Face& section, bool gas)
+			{
+				if (!compact)
+					return swept_volume(inlet.frame, sweep_spans, section, gas ? interface_overlap : 0);
+				gp_Pnt join = outlet_origin.Translated(
+					-gp_Vec(outlet_tangent) * system->outlet_transition_setback
+					+ endpoint_radial * system->compact_ring_radius);
+				const double start_radius = gas ? inlet_radii.second : inlet_radii.first;
+				const double end_radius = system->compact_lobe_radius
+					+ (gas ? 0 : system->outlet_profile.wall_thickness);
+				const gp_Vec delta(p0, join);
+				const gp_Vec axial = gp_Vec(outlet_tangent) * delta.Dot(gp_Vec(outlet_tangent));
+				if (delta.Dot(gp_Vec(outlet_tangent)) <= Precision::Confusion()
+					|| !(end_radius > system->compact_ring_radius))
+					throw std::invalid_argument("Invalid compact collector blend dimensions.");
+				BRepOffsetAPI_ThruSections branch(true, false, 1.0e-6);
+				branch.CheckCompatibility(true);
+				branch.SetParType(Approx_IsoParametric);
+				branch.AddWire(BRepTools::OuterWire(section));
+				TopoDS_Face last;
+				for (int station = 1; station <= 3; ++station)
+				{
+					double t = station / 3.0;
+					double blend = t*t*(3 - 2*t);
+					fgcad_frame frame = inlet.frame;
+					double handle = flanged ? -3*t*t*(1-t)*axial.Magnitude() /
+						(system->outlet_transition_setback - system->flange_back) : 0;
+					frame.origin = point(p0.Translated(axial*t + (delta-axial)*blend + endpoint_radial*(center_handle*handle)));
+					last = disk(frame, start_radius + (end_radius-start_radius)*blend + radius_handle*handle);
+					branch.AddWire(BRepTools::OuterWire(last));
+				}
+				branch.Build();
+				if (!branch.IsDone() || branch.Shape().IsNull())
+					throw std::runtime_error("Compact inlet loft failed. Increase the merge length.");
+				TopoDS_Shape solid = branch.Shape();
+				if (gas && interface_overlap > Precision::Confusion())
+				{
+					// Extend only into the existing runner for the gas connectivity test.
+					auto lead = BRepPrimAPI_MakePrism(disk(inlet.frame, start_radius * 0.7),
+						-gp_Vec(inlet_tangent)*std::min(interface_overlap, 0.5)).Shape();
+					auto extended = fuse_all({solid, lead}, false, nullptr, 1.0e-6, true);
+					TopExp_Explorer solids(extended, TopAbs_SOLID);
+					if (solid_count(extended) != 1)
+						throw std::runtime_error("Compact gas interface did not join the inlet.");
+					solid = solids.Current();
+				}
+				return collector_sweep_volume{ solid, section, last };
+			};
+			collector_sweep_volume branch_outer_sweep = build_branch(inlet_faces.outer, false);
+			collector_sweep_volume branch_inner_sweep = build_branch(inlet_faces.inner, true);
 			metrics.sweep_microseconds += static_cast<uint64_t>(
 				std::chrono::duration_cast<std::chrono::microseconds>(
 					std::chrono::steady_clock::now() - sweep_start).count());
-			metrics.sweep_count += 2;
+			if (compact)
+				metrics.loft_count += 2;
+			else
+				metrics.sweep_count += 2;
 			TopoDS_Shape branch_outer = branch_outer_sweep.solid;
 			TopoDS_Shape branch_inner = branch_inner_sweep.solid;
 			collector_branch_gas_interfaces[index] = branch_inner;
@@ -2500,10 +2583,10 @@ fgcad_status fgcad_document_build_collector_system(
 				}
 				return trim.Shape();
 			};
-			TopoDS_Shape trimmed_outer_union = trim_to_join(
+			TopoDS_Shape trimmed_outer_union = compact ? untrimmed_outer_union : trim_to_join(
 				untrimmed_outer_union,
 				"The collector outer branch union");
-			TopoDS_Shape trimmed_gas_union = trim_to_join(
+			TopoDS_Shape trimmed_gas_union = compact ? untrimmed_gas_union : trim_to_join(
 				untrimmed_gas_union,
 				"The collector gas branch union");
 			struct collector_cut_outline
@@ -2746,12 +2829,111 @@ fgcad_status fgcad_document_build_collector_system(
 				}
 				return loft.Shape();
 			};
+			// A circular arc per half-lobe at each end, joined by axial cubic
+			// controls. The end tangents match both the lobe and the flange neck.
+			auto flange_transition = [&](const collector_cut_outline& cut, bool gas) -> TopoDS_Shape
+			{
+				const gp_Vec axis(outlet_tangent);
+				const double back = system->flange_back;
+				const double run = system->outlet_transition_setback - back;
+				const double d = system->compact_ring_radius;
+				const double r = system->compact_lobe_radius + (gas ? 0 : outlet_wall_thickness);
+				const double radius = (gas ? system->flange_bore : system->flange_neck) / 2;
+				const double alpha = pi / inlet_count;
+				const double beta = alpha + std::asin(d * std::sin(alpha) / r);
+				// Differentiate the intersection angle so adjacent arcs share the
+				// same edge while the lobe centers move toward the outlet axis.
+				const double beta_handle = (center_handle - d*radius_handle/r) * std::sin(alpha)
+					/ std::sqrt(r*r - d*d*std::sin(alpha)*std::sin(alpha));
+				const gp_Pnt neck = outlet_origin.Translated(-axis * back);
+				fgcad_frame neck_frame = system->outlet_frame;
+				neck_frame.origin = point(neck);
+				auto cap = disk(neck_frame, radius);
+				BRepBuilderAPI_Sewing sewing(1.0e-5);
+				sewing.Add(cut.face);
+				sewing.Add(cap);
+				for (size_t i = 0; i < inlet_count; ++i)
+				{
+					gp_Vec u(outlet_origin, point(inlets[i].frame.origin));
+					u -= axis * u.Dot(axis);
+					u.Normalize();
+					gp_Vec v = axis.Crossed(u);
+					for (int half : {-1, 1})
+					{
+						NCollection_Array2<gp_Pnt> poles(1, 3, 1, 4);
+						NCollection_Array2<double> weights(1, 3, 1, 4);
+						for (int j = 1; j <= 4; ++j)
+						{
+							const bool start = j <= 2;
+							const double angle = start ? beta : alpha;
+							const double offset = j == 2 ? run / 3 : j == 3 ? -run / 3 : 0;
+							auto center = (start ? outlet_join_origin.Translated(u*d) : neck).Translated(axis*offset);
+							for (int k = 1; k <= 3; ++k)
+							{
+								const double a = angle * (k-2+half) / 2;
+								const double w = k == 2 ? std::cos(angle/2) : 1;
+								const gp_Vec radial = u*std::cos(a) + v*std::sin(a);
+								poles(k,j) = center.Translated(radial * ((start ? r : radius)/w));
+								weights(k,j) = w;
+								if (j == 2)
+								{
+									// Add one third of the homogeneous derivative to row one.
+									double dw = k == 2 ? -std::sin(beta/2)*beta_handle/2 : 0;
+									double da = beta_handle * (k-2+half) / 2;
+									gp_Vec tangent = axis*(run/3) + u*center_handle
+										+ radial*((radius_handle - r*dw/w)/w)
+										+ (v*std::cos(a)-u*std::sin(a))*(r*da/w);
+									weights(k,j) = w + dw;
+									poles(k,j) = poles(k,1).Translated(tangent*(w/(w+dw)));
+								}
+							}
+						}
+						Handle(Geom_BezierSurface) patch = new Geom_BezierSurface(poles, weights);
+						sewing.Add(BRepBuilderAPI_MakeFace(patch, Precision::Confusion()).Face());
+					}
+				}
+				sewing.Perform();
+				TopExp_Explorer shells(sewing.SewedShape(), TopAbs_SHELL);
+				if (!shells.More() || sewing.NbFreeEdges() || sewing.NbMultipleEdges())
+					throw std::runtime_error("The G25 transition did not close at its section boundaries.");
+				auto shell = TopoDS::Shell(shells.Current());
+				shell.Closed(true);
+				auto blend = BRepBuilderAPI_MakeSolid(shell).Solid();
+				if (!BRepLib::OrientClosedSolid(blend) || !BRepCheck_Analyzer(blend, true).IsValid())
+					throw std::runtime_error("Invalid G25 transition solid.");
+
+				TopoDS_Shape end;
+				if (gas)
+					end = BRepPrimAPI_MakePrism(cap, axis*(back + system->flange_projection)).Shape();
+				else
+				{
+					const gp_Vec radial(unit(system->outlet_frame.normal));
+					BRepBuilderAPI_MakePolygon profile;
+					auto add = [&](double x, double diameter)
+					{
+						profile.Add(outlet_origin.Translated(axis*x + radial*(diameter/2)));
+					};
+					add(-back, 0);
+					add(-back, system->flange_neck);
+					add(-system->flange_shoulder, system->flange_neck);
+					add(-system->flange_apex, system->flange_diameter);
+					add(0, system->flange_diameter);
+					add(0, system->flange_pilot);
+					add(system->flange_projection, system->flange_pilot);
+					add(system->flange_projection, 0);
+					profile.Close();
+					end = BRepPrimAPI_MakeRevol(BRepBuilderAPI_MakeFace(profile.Wire()).Face(),
+						gp_Ax1(outlet_origin, outlet_tangent)).Shape();
+				}
+				++metrics.merge_boolean_count;
+				return fuse_all({blend, end}, false, nullptr, cell_fuzzy_tolerance, true);
+			};
 			auto outlet_profile_radii = radii(system->outlet_profile);
-			TopoDS_Shape outer_transition = loft_from_cut_outline(
+			TopoDS_Shape outer_transition = flanged ? flange_transition(outer_outline, false) : loft_from_cut_outline(
 				outer_outline,
 				disk(system->outlet_frame, outlet_profile_radii.first),
 				"The collector outer outlet transition");
-			TopoDS_Shape gas_transition = loft_from_cut_outline(
+			TopoDS_Shape gas_transition = flanged ? flange_transition(gas_outline, true) : loft_from_cut_outline(
 				gas_outline,
 				disk(system->outlet_frame, outlet_profile_radii.second),
 				"The collector gas outlet transition");
@@ -2831,13 +3013,9 @@ fgcad_status fgcad_document_build_collector_system(
 					for (const TopoDS_Shape& inner_volume : inner_volumes)
 					{
 						TopoDS_Solid inner_solid;
-						for (TopExp_Explorer explorer(inner_volume, TopAbs_SOLID);
-							explorer.More();
-							explorer.Next())
-						{
+						TopExp_Explorer explorer(inner_volume, TopAbs_SOLID);
+						if (explorer.More())
 							inner_solid = TopoDS::Solid(explorer.Current());
-							break;
-						}
 						if (inner_solid.IsNull())
 						{
 							detail << "null,";
@@ -3161,7 +3339,7 @@ fgcad_status fgcad_document_build_collector_system(
 				{
 					gp_Pnt interface_probe = point(inlets[index].frame.origin).Translated(
 						-gp_Vec(unit(inlets[index].frame.tangent))
-							* (system->overlap_length * fraction));
+							* ((system->compact_ring_radius > 0 ? std::min(system->overlap_length, 0.5) : system->overlap_length) * fraction));
 					BRepClass3d_SolidClassifier branch_probe(
 						TopoDS::Solid(collector_branch_gas_interfaces[index]));
 					branch_probe.Perform(interface_probe, gas_fuzzy_tolerance);
@@ -3609,7 +3787,7 @@ fgcad_status fgcad_document_build_collector_system(
 		std::vector<TopoDS_Face> outlet_sources;
 		for (const TopoDS_Face& face : shape_faces(collector_branch_gas))
 		{
-			if (face_on_port_plane(face, system->outlet_frame))
+			if (face_on_port_plane(face, gas_exit))
 			{
 				outlet_sources.push_back(face);
 			}
@@ -3617,7 +3795,7 @@ fgcad_status fgcad_document_build_collector_system(
 		double outlet_inner_radius = radii(system->outlet_profile).second;
 		replacement.gas_outlet_faces = validate_opening(
 			outlet_sources,
-			system->outlet_frame,
+			gas_exit,
 			pi * outlet_inner_radius * outlet_inner_radius,
 			"Collector gas outlet");
 		replacement.gas_shape = complete_gas_solid;
@@ -3698,42 +3876,33 @@ fgcad_status fgcad_document_build_collector_system(
 			"Boolean-fused collector/member assembly: runners="
 				+ std::to_string(members.size())
 				+ "; finalBooleans=1.");
-		double minimum_outlet_projection = std::numeric_limits<double>::infinity();
-		double maximum_outlet_projection = -std::numeric_limits<double>::infinity();
-		gp_Pnt outlet_origin_for_projection = point(system->outlet_frame.origin);
-		gp_Vec outlet_axis_for_projection(unit(system->outlet_frame.tangent));
-		for (TopExp_Explorer explorer(fused, TopAbs_VERTEX);
-			explorer.More();
-			explorer.Next())
+		// The plane limits the collector itself. A return bend can legitimately
+		// cross the same infinite plane well outside the outlet footprint.
+		const gp_Pnt outlet_tip = point(gas_exit.origin);
+		const gp_Vec outlet_axis(unit(gas_exit.tangent));
+		const double outlet_radius = flanged ? system->flange_diameter / 2 : radii(system->outlet_profile).first;
+		const double outlet_limit = outlet_radius + selected_tolerance;
+		auto within_outlet = [&](const gp_Vec& offset)
 		{
-			gp_Pnt vertex = BRep_Tool::Pnt(TopoDS::Vertex(explorer.Current()));
-			double projection = gp_Vec(
-				outlet_origin_for_projection,
-				vertex).Dot(outlet_axis_for_projection);
-			minimum_outlet_projection = std::min(
-				minimum_outlet_projection,
-				projection);
-			maximum_outlet_projection = std::max(
-				maximum_outlet_projection,
-				projection);
-		}
-		double outlet_plane_tolerance = std::max(
-			Precision::Confusion() * 10.0,
-			selected_tolerance);
-		if (maximum_outlet_projection > outlet_plane_tolerance)
+			return offset.Crossed(outlet_axis).SquareMagnitude() <= outlet_limit * outlet_limit;
+		};
+		auto check_outlet_extent = [&](const TopoDS_Shape& shape, bool include_remote_vertices)
 		{
-			throw std::runtime_error(
-				"The Boolean-fused collector extends downstream of its designed outlet plane; "
-				"a cleanup Boolean is intentionally not permitted. Maximum projection="
-					+ std::to_string(maximum_outlet_projection)
-					+ " mm; tolerance=" + std::to_string(outlet_plane_tolerance) + ".");
-		}
-		append_native_log(
-			"collector",
-			"Outlet boundary is clean by construction: extent="
-				+ std::to_string(minimum_outlet_projection)
-				+ " to " + std::to_string(maximum_outlet_projection)
-				+ " mm; finalBooleans=0.");
+			double maximum = -std::numeric_limits<double>::infinity();
+			for (TopExp_Explorer explorer(shape, TopAbs_VERTEX); explorer.More(); explorer.Next())
+			{
+				const gp_Vec offset(outlet_tip, BRep_Tool::Pnt(TopoDS::Vertex(explorer.Current())));
+				if (include_remote_vertices || within_outlet(offset))
+					maximum = std::max(maximum, offset.Dot(outlet_axis));
+			}
+			if (maximum > selected_tolerance)
+				throw std::runtime_error(std::string(include_remote_vertices
+					? "The collector extends beyond its outlet by "
+					: "A runner obstructs the outlet. Move the runner clear of the outlet. Overrun: ")
+					+ std::to_string(maximum) + " mm.");
+		};
+		check_outlet_extent(collector_wall, true);
+		check_outlet_extent(fused, false);
 		runner_source* published_outlet = nullptr;
 		for (runner_source& source : replacement.sources)
 		{
@@ -3772,8 +3941,9 @@ fgcad_status fgcad_document_build_collector_system(
 			nearest_outlet_face_distance = std::min(
 				nearest_outlet_face_distance,
 				outlet_distance);
-			if (outlet_distance
-				<= Precision::Confusion() * 1000.0)
+			if (within_outlet(from_outlet)
+				&& (face_on_port_plane(published_faces[face_index], system->outlet_frame)
+					|| (flanged && face_on_port_plane(published_faces[face_index], gas_exit))))
 			{
 				published_outlet->faces.push_back(published_faces[face_index]);
 			}

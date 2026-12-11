@@ -128,6 +128,8 @@ public sealed class CadTessellation
 
 	public CadFaceRange[] Faces { get; init; } = Array.Empty<CadFaceRange>();
 
+	internal CadEdgePolyline[] ProfileEdges { get; init; } = Array.Empty<CadEdgePolyline>();
+
 	public CadEdgePolyline[] Edges { get; init; } = Array.Empty<CadEdgePolyline>();
 
 	public CadPoint3 Minimum { get; init; }

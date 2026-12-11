@@ -277,6 +277,7 @@ fgcad_status fgcad_document_save_xcaf(fgcad_document* document, const char* path
 		}
 
 		std::string path = require_text(path_utf8, "path_utf8");
+		std::lock_guard<std::recursive_mutex> lock(xcaf_mutex);
 		auto xcaf = make_xcaf_document(
 			document->parts,
 			document->runners,
@@ -314,6 +315,7 @@ fgcad_status fgcad_document_load_xcaf(fgcad_document* document, const char* path
 			throw std::invalid_argument("The document cannot be null.");
 		}
 
+		std::lock_guard<std::recursive_mutex> lock(xcaf_mutex);
 		Handle(TDocStd_Document) xcaf;
 		auto owner = std::make_shared<xcaf_document_owner>();
 		Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
@@ -638,6 +640,7 @@ fgcad_status fgcad_document_export_step_ap242(fgcad_document* document, const ch
 				"STEP export cannot read an uncommitted exact-geometry publication.");
 		}
 
+		std::lock_guard<std::recursive_mutex> lock(xcaf_mutex);
 		auto xcaf = make_xcaf_document(
 			document->parts,
 			document->runners,
@@ -677,6 +680,7 @@ fgcad_status fgcad_document_export_gas_step_ap242(
 				"Gas STEP export cannot read an uncommitted exact-geometry publication.");
 		}
 
+		std::lock_guard<std::recursive_mutex> lock(xcaf_mutex);
 		auto xcaf = make_gas_xcaf_document(
 			document->runners,
 			document->collectors);

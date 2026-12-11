@@ -4,6 +4,14 @@ namespace FishGfx.ManifoldCad;
 
 internal sealed partial class ManifoldCadApplication
 {
+	private void ShowNodeInspector(RunnerNode node)
+	{
+		bezierInspectorProperties = Array.Empty<string>();
+		bool bound = node?.DefinitionId == RunnerNodes.CubicBezier && ActiveRunner != null &&
+			FindBoundInlet(ActiveRunner.Id, node.Id) != null;
+		ui.SetNode(node, bound);
+	}
+
 	private void UpdateBezierEditor(RunnerNode node)
 	{
 		bezierInspectorProperties = Array.Empty<string>();
@@ -56,7 +64,7 @@ internal sealed partial class ManifoldCadApplication
 				&& candidate.EditRevision == runner.EditRevision
 				&& candidate.GenerationStamp == stamp;
 			RunnerFeature feature = matching
-				? candidate.Chain?.Features.FirstOrDefault(item =>
+				? candidate.EditFeatures?.FirstOrDefault(item =>
 					item.NodeId == node.Id
 					&& item.Kind == RunnerFeatureKind.CubicBezier)
 				: null;
@@ -141,12 +149,13 @@ internal sealed partial class ManifoldCadApplication
 	{
 		if (!control.Editable)
 		{
-			ui.SetStatus(overlay.Identity.OwnerKind == CurveDisplayOwnerKind.RunnerBezier
+			ui.SetStatus(control.RunnerPointKind == RunnerPathPointKind.Start ? "The start follows the previous section."
+				: overlay.Identity.OwnerKind == CurveDisplayOwnerKind.RunnerBezier
 				? "This control is collector-constrained. Select the collector inlet to move it."
 				: "Collector branch controls are read-only; edit the inlet/outlet frame or numeric parameters.");
 			return;
 		}
-		if (overlay.Freshness == CurveDisplayFreshness.Stale)
+		if (overlay.Freshness == CurveDisplayFreshness.Stale && HasPendingRegeneration())
 		{
 			ui.SetStatus("Wait for the committed curve evaluation before editing this control.");
 		}
@@ -185,7 +194,7 @@ internal sealed partial class ManifoldCadApplication
 		RegenerateRunner(runner);
 		if (runner == ActiveRunner)
 		{
-			ui.SetNode(node);
+			ShowNodeInspector(node);
 		}
 	}
 
@@ -204,7 +213,7 @@ internal sealed partial class ManifoldCadApplication
 		RunnerNode node = nodeCanvas.SelectedNode;
 		if (node != null)
 		{
-			ui.SetNode(node);
+			ShowNodeInspector(node);
 		}
 	}
 }

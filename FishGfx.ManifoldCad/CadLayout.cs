@@ -24,18 +24,11 @@ internal static class CadLayout
 	internal const float RightWidth = 320;
 	internal const float GraphHeight = 320;
 
-	internal static CadRect Viewport(int width, int height)
+	internal static CadRect Viewport(int width, int height, bool graphOpen = false)
 	{
-		return new CadRect(
-			LeftWidth,
-			GraphHeight,
-			Math.Max(1, width - LeftWidth - RightWidth),
-			Math.Max(1, height - ToolbarHeight - GraphHeight)
-		);
+		float bottom = graphOpen ? GraphHeight : 0;
+		return new CadRect(0, bottom, Math.Max(1, width), Math.Max(1, height - bottom));
 	}
 
-	internal static CadRect Graph(int width)
-	{
-		return new CadRect(LeftWidth, 0, Math.Max(1, width - LeftWidth - RightWidth), GraphHeight);
-	}
+	internal static CadRect Graph(int width) => new(0, 0, Math.Max(1, width), GraphHeight);
 }

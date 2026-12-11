@@ -266,6 +266,10 @@ public static class RunnerCollectionJson
 			OutletProfile = system.OutletProfile,
 			OutletStubLength = system.OutletStubLength,
 			MergeLength = system.MergeLength,
+			CompactRadial = system.CompactRadial,
+			OutletKind = system.OutletKind,
+			AutoLength = system.AutoLength,
+			InletClearance = system.InletClearance,
 			OverlapLength = system.OverlapLength,
 			OutletTransitionSetback = system.OutletTransitionSetback,
 			BranchEndHandleLength = system.BranchEndHandleLength,
@@ -316,6 +320,10 @@ public static class RunnerCollectionJson
 			OutletProfile = dto.OutletProfile,
 			OutletStubLength = dto.OutletStubLength,
 			MergeLength = dto.MergeLength,
+			CompactRadial = dto.CompactRadial,
+			OutletKind = dto.OutletKind,
+			AutoLength = dto.AutoLength,
+			InletClearance = dto.InletClearance,
 			OverlapLength = dto.OverlapLength,
 			OutletTransitionSetback = outletTransitionSetback,
 			BranchEndHandleLength = dto.BranchEndHandleLength,
@@ -451,6 +459,10 @@ public static class RunnerCollectionJson
 		public PipeProfile OutletProfile { get; set; }
 		public double OutletStubLength { get; set; }
 		public double MergeLength { get; set; }
+		public bool CompactRadial { get; set; }
+		public CollectorOutletKind OutletKind { get; set; }
+		public bool AutoLength { get; set; } = true;
+		public double InletClearance { get; set; } = 2;
 		public double OverlapLength { get; set; }
 		public double? OutletTransitionSetback { get; set; }
 		public double BranchEndHandleLength { get; set; }

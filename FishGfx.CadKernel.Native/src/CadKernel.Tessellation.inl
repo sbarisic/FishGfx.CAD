@@ -41,11 +41,20 @@ fgcad_status fgcad_document_tessellate_part(
 			throw std::invalid_argument("Tessellation arguments cannot be null.");
 		}
 
-		auto result = tessellate(
-			placed(find_part(*document, require_text(part_id, "part_id"))),
-			linear_deflection,
-			angular_deflection
-		);
+		const auto& part = find_part(*document, require_text(part_id, "part_id"));
+		auto result = tessellate(placed(part), linear_deflection, angular_deflection);
+		// Transfer each opening once under the ID of its exact inner wire.
+		// Ordinary edge ranges keep their own IDs for CAD edge selection.
+		for (const auto& record : part.topology)
+		{
+			if (record.info.kind != FGCAD_TOPOLOGY_CLOSED_PROFILE) continue;
+			auto wire = record.shape.Moved(TopLoc_Location(part.placement));
+			for (TopExp_Explorer edges(wire, TopAbs_EDGE); edges.More(); edges.Next())
+			{
+				append_edge_polyline(*result, TopoDS::Edge(edges.Current()),
+					record.info.id, FGCAD_TOPOLOGY_CLOSED_PROFILE);
+			}
+		}
 		*output = result.release();
 		return FGCAD_STATUS_OK;
 	});

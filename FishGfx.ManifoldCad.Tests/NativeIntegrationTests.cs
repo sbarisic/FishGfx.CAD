@@ -202,6 +202,11 @@ public sealed class NativeIntegrationTests
 		RunnerEvaluationResult invalid = await project.EvaluateRunnerAsync(document, runner, cancellationToken);
 		Assert.False(invalid.Success);
 		Assert.Contains(invalid.Diagnostics, diagnostic => diagnostic.NodeId == bezier.Id);
+		Assert.Null(invalid.Chain);
+		Assert.Equal(evaluation.Chain.Features.Count, invalid.EditFeatures.Count);
+		Assert.Equal(feature.EntryFrame, invalid.EditFeatures[^1].EntryFrame);
+		Assert.Equal(feature.Control2, invalid.EditFeatures[^1].ExitFrame.Origin);
+		Assert.Equal(feature.Control2, invalid.EditFeatures[^1].Control2);
 		CadRevisioned<CadTessellation> stale = await document.TessellateRunnerAsync(
 			runner.Id,
 			cancellationToken: cancellationToken

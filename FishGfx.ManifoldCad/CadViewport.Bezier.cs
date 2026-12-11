@@ -82,7 +82,7 @@ internal sealed partial class CadViewport
 		return true;
 	}
 
-	private bool TryBeginBezierHandle(PickContext context)
+	private bool TryBeginBezierHandle(PickContext context, RunnerPathPointKind? requested = null)
 	{
 		CurveDisplayOverlay overlay = curveOverlayState.Overlay;
 		if (overlay == null || !curveOverlayState.HasDisplayForSelection)
@@ -94,6 +94,7 @@ internal sealed partial class CadViewport
 		float best = 13;
 		foreach (CurveDisplayControl control in overlay.Controls)
 		{
+			if (requested.HasValue && control.RunnerPointKind != requested) continue;
 			Vector3 projected = camera.WorldToScreen(ToVector(control.Position));
 			if (!IsProjectedPointInClip(projected))
 			{
@@ -143,7 +144,7 @@ internal sealed partial class CadViewport
 		return true;
 	}
 
-	private void UpdateBezierDrag(CadRect bounds, Vector2 mouse)
+	internal void UpdateBezierDrag(CadRect bounds, Vector2 mouse)
 	{
 		if (!activeBezierHandle.HasValue || bezierDraft == null)
 		{
@@ -174,7 +175,7 @@ internal sealed partial class CadViewport
 		}
 	}
 
-	private void CompleteBezierDrag()
+	internal void CompleteBezierDrag()
 	{
 		if (!activeBezierHandle.HasValue)
 		{

@@ -139,6 +139,9 @@ public sealed class RunnerEvaluationResult
 	public long EditRevision { get; internal set; }
 	public CadGenerationStamp GenerationStamp { get; internal set; }
 	public RunnerFeatureChain Chain { get; internal set; }
+	// Display-only controls must never satisfy Success or enter solid construction.
+	internal IReadOnlyList<RunnerFeature> RecoveryFeatures { get; init; }
+	internal IReadOnlyList<RunnerFeature> EditFeatures => Chain?.Features ?? RecoveryFeatures;
 	public IReadOnlyList<CadDiagnostic> Diagnostics { get; internal set; } = Array.Empty<CadDiagnostic>();
 	public double LengthMillimetres => Chain?.LengthMillimetres ?? 0;
 	public bool LengthIsToleranceControlled => Chain?.Features

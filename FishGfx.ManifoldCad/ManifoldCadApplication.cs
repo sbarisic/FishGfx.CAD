@@ -17,6 +17,7 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 	private const double InteractiveLinearDeflection = 0.5;
 	private const double InteractiveAngularDeflection = Math.PI / 12;
 	private readonly bool autoMode;
+	private readonly bool autoImport;
 	private readonly Stopwatch timer = Stopwatch.StartNew();
 	private readonly Dictionary<Guid, RunnerEvaluationResult> evaluations = new();
 	private readonly Dictionary<(Guid SystemId, Guid RunnerId), RunnerFeature[]> collectorRunnerGeometry = new();
@@ -45,6 +46,7 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 	private float scrollDelta;
 	private double previousTime;
 	private bool disposed;
+	private bool hudCapture;
 	private bool autoFrameCaptured;
 	private int autoRenderedFrames;
 	private int autoVisibleSamples;
@@ -58,15 +60,22 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 
 	internal ManifoldCadApplication(string[] args)
 	{
-		autoMode = args.Contains("--auto", StringComparer.OrdinalIgnoreCase);
+		benchmark = args.Contains("--benchmark");
+		int referenceArg = Array.IndexOf(args, "--reference-ply");
+		if (referenceArg >= 0) referenceFixture = args[referenceArg + 1];
+		autoDraw = args.Contains("--auto-draw");
+		autoCurves = args.Contains("--auto-curves");
+		autoBuilder = autoDraw || autoCurves || args.Contains("--auto-builder");
+		autoImport = args.Contains("--auto-import");
+		autoMode = autoImport || autoBuilder || benchmark || args.Contains("--auto", StringComparer.OrdinalIgnoreCase);
 	}
 
 	internal void Run()
 	{
-		window = new RenderWindow(InitialWidth, InitialHeight, "FishGfx Parametric Manifold CAD", true);
+		window = new RenderWindow(benchmark ? 1920 : InitialWidth, benchmark ? 1080 : InitialHeight, "FishGfx Parametric Manifold CAD", true);
 		input = new InputManager(window);
 		ui = new CadUi(window);
-		viewport = new CadViewport(window.Graphics);
+		viewport = new CadViewport(window.Graphics) { Builder = builder };
 		nodeCanvas = new CadNodeCanvas();
 		font = new TrueTypeFont(Path.Combine(AppContext.BaseDirectory, "data", "fonts", "Consolas-Regular.ttf"));
 		uiCamera = new Camera();
@@ -75,9 +84,10 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		window.Scrolled += OnScroll;
 		window.Resized += OnResize;
 		WireEvents();
-		if (autoMode)
+		if (autoMode && !autoImport)
 		{
-			ConfigureAutomaticFixture();
+			if (autoBuilder || (benchmark && referenceFixture != null)) ConfigureBuilderFixture();
+			else ConfigureAutomaticFixture();
 		}
 
 		evaluation = ActiveRunner != null
@@ -88,6 +98,7 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 
 		while (!window.IsCloseRequested)
 		{
+			if (benchmark) BeginBenchmarkFrame();
 			input.BeginFrame();
 			ui.BeginFrame();
 			scrollDelta = 0;
@@ -98,7 +109,7 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 			Update(deltaTime, (float)now);
 			Render(deltaTime, (float)now);
 
-			if (autoMode && now >= 2.5 && !HasPendingRegeneration())
+			if (benchmark ? EndBenchmarkFrame() : autoFrameCaptured && !HasPendingRegeneration())
 			{
 				ValidateAutomaticFrame();
 				window.IsCloseRequested = true;
@@ -135,6 +146,8 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 			window.Resized -= OnResize;
 		}
 
+		loadingScan?.Dispose();
+		currentScan?.Dispose();
 		document?.Dispose();
 		viewport?.Dispose();
 		font?.Dispose();
@@ -146,6 +159,9 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 
 	private void WireEvents()
 	{
+		ui.ReferenceRequested += (path,relink) => TryOperation(() => StartScan(path,relink));
+		ui.ScanCommand += command => TryOperation(() => ScanCommand(command));
+		ui.ScanField += (field,value) => TryOperation(() => ScanField(field,value));
 		ui.ImportRequested += ImportStep;
 		ui.ReplaceRequested += ReplaceStep;
 		ui.OpenProjectRequested += OpenProject;
@@ -162,6 +178,7 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		ui.TransformChanged += TransformSelection;
 		ui.NodeParameterChanged += ChangeNodeParameter;
 		ui.CollectorParameterChanged += ChangeCollectorParameter;
+		ui.CollectorOutletChanged += ChangeCollectorOutlet;
 		ui.AddNodeRequested += () =>
 		{
 			if (ActiveRunner == null)
@@ -207,7 +224,8 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		viewport.GizmoDraftCancelled += () => CancelGizmoDraft();
 		nodeCanvas.SelectionChanged += node =>
 		{
-			ui.SetNode(node);
+			ShowNodeInspector(node);
+			if (node != null && !autoMode && builder.Tool != BuildTool.CurveEdit) ui.Inspect(true);
 			UpdateBezierEditor(node);
 		};
 		viewport.BezierCommitRequested += CommitBezierDraft;
@@ -242,28 +260,46 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 			TryOperation(action);
 		}
 
-		if (input.WasKeyPressed(Key.Escape))
-		{
-			if (!viewport.CancelActiveIm3dManipulation()
-				&& !CancelGizmoDraft()
-				&& !viewport.CancelBezierDraft())
-			{
-				window.IsCloseRequested = true;
-			}
-		}
-
-		CadRect viewportBounds = CadLayout.Viewport(window.Width, window.Height);
-		CadRect graphBounds = CadLayout.Graph(window.Width);
+		PumpScan();
 		Vector2 mouse = input.MousePosition;
-		viewport.OnScroll(viewportBounds.Contains(mouse) ? scrollDelta : 0);
-		viewport.Update(viewportBounds, input, mouse, deltaTime);
-		nodeCanvas.Update(ActiveGraph, graphBounds, input, mouse, graphBounds.Contains(mouse) ? scrollDelta : 0);
-		ui.Update(deltaTime, time);
+		bool modal = ui.Modal;
+		if (!input.IsMouseButtonDown(MouseButton.Left) && !input.IsMouseButtonDown(MouseButton.Right)
+			&& !input.IsMouseButtonDown(MouseButton.Middle)) hudCapture = false;
+		bool hudMenu = menu != null;
+		bool blocked = HandleHud(mouse);
+		bool planeKey = builder.Active && !ui.Typing && !modal && input.WasKeyPressed(Key.Tab);
+		ui.Update(deltaTime, time, menuCapturedInput: hudMenu || menu != null);
+		if (planeKey) ui.ClearFocus();
+		blocked |= modal || ui.Modal;
+		if (blocked && (input.WasMouseButtonPressed(MouseButton.Left) ||
+			input.WasMouseButtonPressed(MouseButton.Right) || input.WasMouseButtonPressed(MouseButton.Middle)))
+			hudCapture = true;
+		blocked |= hudCapture;
+		CadRect viewportBounds = CadLayout.Viewport(window.Width, window.Height, builder.GraphOpen);
+		CadRect graphBounds = CadLayout.Graph(window.Width);
+		bool available = !blocked && viewportBounds.Contains(mouse);
+		viewport.OnScroll(available ? scrollDelta : 0);
+		viewport.Update(viewportBounds, input, mouse, deltaTime, blocked);
+		if (viewport.EditingScan)
+		{
+			if (available && input.WasMouseButtonPressed(MouseButton.Left))
+				TryOperation(() => PickReference(viewportBounds, mouse));
+			return;
+		}
+		if (builder.GraphOpen && !blocked && !ui.Typing && !builder.Active)
+			nodeCanvas.Update(ActiveGraph, graphBounds, input, mouse, graphBounds.Contains(mouse) ? scrollDelta : 0);
+		if (autoDraw)
+		{
+			viewport.ResetTubes();
+			builder.ShowRunner(viewport);
+		}
+		else if (benchmark) BenchmarkPreview();
+		else TryOperation(() => UpdateConstruction(viewportBounds, mouse, available));
 	}
 
-	private void Render(float deltaTime, float time)
+	private void Render(float deltaTime, float time, string diagnosticImage = null)
 	{
-		CadRect viewportBounds = CadLayout.Viewport(window.Width, window.Height);
+		CadRect viewportBounds = CadLayout.Viewport(window.Width, window.Height, builder.GraphOpen);
 		CadRect graphBounds = CadLayout.Graph(window.Width);
 		RenderState overlayState = RenderState.Default with
 		{
@@ -297,15 +333,32 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 				Color.White,
 				viewportTarget.ColorAttachments[0]
 			);
-			nodeCanvas.Render(pass, ActiveGraph, graphBounds, font, evaluation);
-			ui.Render(pass, deltaTime, time);
+			if (builder.GraphOpen) nodeCanvas.Render(pass, ActiveGraph, graphBounds, font, evaluation);
+			if (builder.Tool == BuildTool.CurveEdit) viewport.DrawCurveHandles(pass, viewportBounds);
+			if (viewport.EditingScan) DrawLandmarks(pass, viewportBounds);
+			if (!ui.Modal) ui.Render(pass, deltaTime, time);
+			DrawHud(pass);
+			if (ui.Modal) ui.Render(pass, deltaTime, time);
 		}
 
-		if (autoMode && time >= 2.5f && !autoFrameCaptured)
+		if (diagnosticImage != null)
+		{
+			window.ReadPixels();
+			CaptureScreenshot(Path.GetFullPath(diagnosticImage));
+		}
+		bool captureDue = benchmark ? autoRenderedFrames == 5
+			: autoImport ? autoRenderedFrames == 1
+			: time >= 2.5f;
+		if (diagnosticImage == null && autoMode && captureDue && !autoFrameCaptured)
 		{
 			window.ReadPixels();
 			autoVisibleSamples = CountVisibleSamples();
-			autoScreenshotPath = Path.GetFullPath(Path.Combine("artifacts", "manifold-cad-auto.png"));
+			string name = autoImport ? "builder-import.png"
+				: autoCurves ? "builder-curves.png"
+				: autoDraw ? "builder-draw.png"
+				: autoBuilder ? "builder-exact.png"
+				: "manifold-cad-auto.png";
+			autoScreenshotPath = Path.GetFullPath(Path.Combine("artifacts", name));
 			Directory.CreateDirectory(Path.GetDirectoryName(autoScreenshotPath));
 			CaptureScreenshot(autoScreenshotPath);
 			autoFrameCaptured = true;
@@ -313,7 +366,7 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 
 		frame.Present();
 
-		if (autoMode)
+		if (autoMode && diagnosticImage == null)
 		{
 			autoRenderedFrames++;
 		}
@@ -322,8 +375,11 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 	private void RefreshUi()
 	{
 		CadTransform? selectedPartDraftTransform = ResolvePartDraftTransform(selectedPart, partDraft);
+		if (project.ActiveCollectorSystem is { CompactRadial: true } compact && project.View.ActiveCollectorInletId.HasValue)
+			project.SetActiveCollector(compact.Id);
 		viewport.SetMates(project);
 		viewport.SetCollectors(project, evaluations);
+		viewport.SyncCurves(project, evaluations);
 		if (project.ActiveCollectorSystem != null)
 		{
 			CadCollectorInlet activeInlet = project.ActiveCollectorSystem.Inlets.FirstOrDefault(
@@ -356,6 +412,7 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 				selectedPartDraftTransform);
 		}
 		ui.SetModel(project, selectedPart?.Id, selectedMate?.Id, ActiveRunner?.Id);
+		if (builder.Draft != null) return;
 		if (project.ActiveCollectorSystem != null)
 		{
 			CadCollectorInlet inlet = project.ActiveCollectorSystem.Inlets.FirstOrDefault(
@@ -378,9 +435,9 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 				displayTransform.Translation,
 				displayTransform.Rotation.ToEulerDegrees());
 		}
-		if (project.ActiveCollectorSystem == null)
+		if (project.ActiveCollectorSystem == null || nodeCanvas.SelectedNode != null)
 		{
-			ui.SetNode(nodeCanvas.SelectedNode);
+			ShowNodeInspector(nodeCanvas.SelectedNode);
 		}
 		RefreshCurveDisplayOverlay();
 	}

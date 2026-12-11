@@ -75,7 +75,9 @@ internal sealed partial class ManifoldCadApplication
 			{
 				viewport.SetBezierInvalid(current.Id, invalidNodeId);
 			}
-			ui.SetStatus($"{current.Name}: {completion.Error.Message}", true);
+			ui.SetStatus(completion.Evaluation?.RecoveryFeatures != null
+				? $"{current.Name} needs a curve correction. Press 5 and drag the red handles. {RunnerGraphBuilder.BendWarning(completion.Evaluation) ?? completion.Error.Message}"
+				: $"{current.Name}: {completion.Error.Message}", true);
 			RefreshUi();
 			return;
 		}
@@ -88,6 +90,7 @@ internal sealed partial class ManifoldCadApplication
 		if (!completion.Request.ExactBuild)
 		{
 			runnerBuildErrors.Remove(current.Id);
+			viewport.AddOrReplace(null, current.Id, viewport.PreviewMesh([completion.Evaluation]), true, true);
 			ui.SetStatus(
 				$"{current.Name}: preview evaluated in "
 					+ $"{completion.EvaluationMilliseconds} ms; exact geometry is stale."
@@ -251,7 +254,9 @@ internal sealed partial class ManifoldCadApplication
 			{
 				runnerBuildErrors[inlet.Binding.RunnerId] = completion.Error.Message;
 			}
-			ui.SetStatus($"{current.Name}: {completion.Error.Message}", true);
+			var bendWarning = completion.Evaluations.Values.Select(RunnerGraphBuilder.BendWarning).FirstOrDefault(w => w != null);
+			ui.SetStatus(bendWarning != null ? $"{current.Name}: {bendWarning} Press 5 and adjust the red curve."
+				: $"{current.Name}: {completion.Error.Message}", true);
 			RefreshUi();
 			return;
 		}
@@ -261,8 +266,13 @@ internal sealed partial class ManifoldCadApplication
 			foreach ((Guid runnerId, RunnerEvaluationResult result) in completion.Evaluations)
 			{
 				evaluations[runnerId] = result;
+				if (runnerId == ActiveRunner?.Id) evaluation = result;
+				viewport.RemoveRunner(runnerId);
 				runnerBuildErrors.Remove(runnerId);
 			}
+			viewport.AddOrReplace(null, current.Id, viewport.PreviewMesh(completion.Evaluations.Values, current), true, true);
+			current.IsResolved = current.Inlets.All(i => i.BranchPath?.IsFeasible == true);
+			current.Diagnostic = current.IsResolved ? null : "Check the highlighted collector branches.";
 			ui.SetStatus(
 				$"{current.Name}: preview evaluated in "
 					+ $"{completion.EvaluationMilliseconds} ms; exact geometry is stale."

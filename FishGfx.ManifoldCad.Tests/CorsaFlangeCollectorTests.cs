@@ -168,13 +168,76 @@ public sealed class CorsaFlangeCollectorTests
 	}
 
 	[Fact]
+	public async Task IndependentWorkersCanImportTheSameFlangeConcurrently()
+	{
+		var token = TestContext.Current.CancellationToken;
+		string path = Path.Combine(AppContext.BaseDirectory, "TestData", "corsa_flange.step");
+		await Task.WhenAll(Enumerable.Range(0, 4).Select(async index =>
+		{
+			await using var document = await CadDocument.CreateAsync(token);
+			var part = new ManifoldProject().AddPart($"Flange {index}");
+			await document.ImportStepAsync(part, path, token);
+			var topology = (await document.GetTopologyAsync(part.Id, token)).Value;
+			Assert.NotEmpty(topology);
+		}));
+	}
+
+	[Theory]
+	[InlineData(2)]
+	[InlineData(3)]
+	public async Task CompactMixedInletsBuildOneHollowSolid(int count)
+	{
+		var token = TestContext.Current.CancellationToken;
+		await using var fixture = await CorsaCollectorFixture.CreateAsync(token,count,true);
+		var system = fixture.Collector;
+		var profiles = fixture.MemberEvaluations.Values.Select(r => r.Chain.ActiveProfile).ToArray();
+		Assert.Equal(2,profiles.Select(p => p.InnerAreaMillimetresSquared).Distinct().Count());
+		Assert.Equal(profiles.Sum(p => p.InnerAreaMillimetresSquared),
+			Math.PI * Math.Pow(system.OutletProfile.InnerRadiusMillimetres,2),8);
+		await fixture.Document.BeginCollectorSystemBuildAsync(system,token);
+		foreach (var runner in fixture.Runners)
+			await fixture.Document.BuildRunnerAsync(runner,fixture.MemberEvaluations[runner.Id],system,token);
+		await fixture.Document.BuildCollectorSystemAsync(system,fixture.MemberEvaluations,token);
+		await fixture.Document.CommitCollectorSystemBuildAsync(system.Id,system.GenerationRevision,CancellationToken.None);
+		var metrics = (await fixture.Document.GetBuildMetricsAsync(system.Id,token)).Value;
+		Assert.Equal(1u,metrics.Topology.SolidCount);
+		Assert.Equal(1u,metrics.Topology.ShellCount);
+		Assert.Equal((uint)count,metrics.Operations.GasOverlapCount);
+	}
+
+	[Fact]
+	public async Task ReturnBendCanPassBeyondTheOutletPlaneAwayFromTheFlange()
+	{
+		var token = TestContext.Current.CancellationToken;
+		await using var fixture = await CorsaCollectorFixture.CreateAsync(token,2,returnBend:true);
+		var system = fixture.Collector;
+		var document = fixture.Document;
+		await document.BeginCollectorSystemBuildAsync(system,token);
+		foreach (var runner in fixture.Runners)
+		{
+			var result = fixture.MemberEvaluations[runner.Id];
+			Assert.True(result.Success, FormatDiagnostics(result));
+			await document.BuildRunnerAsync(runner,result,system,token);
+		}
+		await document.BuildCollectorSystemAsync(system,fixture.MemberEvaluations,token);
+		await document.CommitCollectorSystemBuildAsync(system.Id,system.GenerationRevision,CancellationToken.None);
+		var mesh = (await document.TessellateCollectorSystemAsync(system.Id,0.35,Math.PI/12,token)).Value;
+		var points = mesh.Vertices.Select(v => system.OutletFrame.InverseTransformPoint(new(v.X,v.Y,v.Z))).ToArray();
+		Assert.Contains(points, p => p.X > 10 && Math.Sqrt(p.Y*p.Y+p.Z*p.Z) > 100);
+		Assert.Equal(1,points.Where(p => Math.Sqrt(p.Y*p.Y+p.Z*p.Z) < 38.11).Max(p => p.X),3);
+	}
+
+	[Fact]
 	public async Task FourLargestOpeningsBuildAndTessellateCircularCollector()
 	{
 		CancellationToken cancellationToken = TestContext.Current.CancellationToken;
 		await using CorsaCollectorFixture fixture = await CorsaCollectorFixture.CreateAsync(
 			cancellationToken
 		);
-		Assert.Equal(25.4, fixture.Collector.OutletTransitionSetback, 9);
+		Assert.True(fixture.Collector.CompactRadial);
+		Assert.Equal(80.8, fixture.Collector.MergeLength, 9);
+		Assert.True(fixture.Collector.HasG25);
+		Assert.Equal(16.2 + 64.6 * 0.46, fixture.Collector.OutletTransitionSetback, 9);
 		fixture.Collector.OutletProfile = CadCollectorSystem.AreaPreservingOutletProfile(
 			fixture.MemberEvaluations.Values.Select(result => result.Chain.ActiveProfile),
 			fixture.Collector.OutletProfile.WallThicknessMillimetres
@@ -225,16 +288,15 @@ public sealed class CorsaFlangeCollectorTests
 				fixture.Runners.Select(async runner => (await fixture.Document
 					.GetBuildMetricsAsync(runner.Id, cancellationToken)).Value)
 			);
-			Assert.Equal(4u, coldCollectorMetrics.Operations.MergeBooleanCount);
+			Assert.Equal(6u, coldCollectorMetrics.Operations.MergeBooleanCount);
 			Assert.Equal(0u, coldCollectorMetrics.Operations.InterfaceBooleanCount);
 			Assert.Equal(1u, coldCollectorMetrics.Operations.FinalBooleanCount);
 			Assert.Equal(1u, coldCollectorMetrics.Operations.GasFusionCount);
 			Assert.Equal((uint)fixture.Collector.Inlets.Count,
 				coldCollectorMetrics.Operations.GasOverlapCount);
-			Assert.Equal((uint)(fixture.Collector.Inlets.Count * 2),
-				coldCollectorMetrics.Operations.SweepCount);
-			Assert.Equal(3u, coldCollectorMetrics.Operations.CutCount);
-			Assert.Equal(2u, coldCollectorMetrics.Operations.LoftCount);
+			Assert.Equal(0u, coldCollectorMetrics.Operations.SweepCount);
+			Assert.Equal(1u, coldCollectorMetrics.Operations.CutCount);
+			Assert.Equal(10u, coldCollectorMetrics.Operations.LoftCount);
 			Assert.Equal(1u, coldCollectorMetrics.Topology.SolidCount);
 			Assert.Equal(1u, coldCollectorMetrics.Topology.ShellCount);
 			Assert.Equal(
@@ -268,7 +330,13 @@ public sealed class CorsaFlangeCollectorTests
 					fixture.Collector.OutletFrame.Tangent
 				)
 			);
-			Assert.InRange(furthestDownstream, -0.1, 0.1);
+			Assert.InRange(furthestDownstream, 0.999, 1.001);
+			var points = tessellation.Vertices.Select(v =>
+				fixture.Collector.OutletFrame.InverseTransformPoint(new(v.X,v.Y,v.Z))).ToArray();
+			foreach (var (axial, radius) in new[] { (1d,27d), (1,30), (0,30), (0,38.1),
+				(-4.1,38.1), (-4.1-6.4*Math.Tan(Math.PI/9),31.7), (-16.2,31.7), (-16.2,27) })
+				Assert.Contains(points, p => Math.Abs(p.X-axial) < 0.001 &&
+					Math.Abs(Math.Sqrt(p.Y*p.Y+p.Z*p.Z)-radius) < 0.001);
 
 			_ = await fixture.Document.TessellateCollectorSystemAsync(
 				fixture.Collector.Id,
@@ -646,7 +714,7 @@ public sealed class CorsaFlangeCollectorTests
 		public IReadOnlyDictionary<Guid, RunnerEvaluationResult> MemberEvaluations { get; }
 
 		public static async Task<CorsaCollectorFixture> CreateAsync(
-			CancellationToken cancellationToken
+			CancellationToken cancellationToken, int count = 4, bool mixed = false, bool returnBend = false
 		)
 		{
 			string path = Path.Combine(
@@ -666,6 +734,7 @@ public sealed class CorsaFlangeCollectorTests
 					.GetTopologyAsync(part.Id, cancellationToken)).Value;
 				NativeTopologyDescriptor[] openings = SelectFourLargestOpenings(topology);
 				Assert.Equal(4, openings.Length);
+				openings = openings.Take(count).ToArray();
 
 				List<CadRunner> runners = new();
 				for (int index = 0; index < openings.Length; index++)
@@ -683,7 +752,23 @@ public sealed class CorsaFlangeCollectorTests
 						mateFrame.RadiusMillimetres
 					);
 					await document.BindMateSelectorAsync(mate, cancellationToken);
-					runners.Add(project.AddRunner(mate.Id, $"Corsa runner {index + 1}"));
+					var runner = project.AddRunner(mate.Id, $"Corsa runner {index + 1}");
+					if (returnBend)
+					{
+						// Double back beside the ports, leaving the outlet clear while the
+						// first leg extends past its plane on the other side of the bend.
+						var bend = runner.Graph.Nodes.Single(n => n.DefinitionId == RunnerNodes.Bend);
+						bend.Properties["angle"] = "180";
+						bend.Properties["radius"] = "85";
+						var frame = mateFrame.Frame;
+						var side = CadPoint3.Cross(frame.Tangent, openings[1].Center-openings[0].Center);
+						double angle = Math.Atan2(CadPoint3.Dot(side,frame.Binormal),CadPoint3.Dot(side,frame.Normal));
+						bend.Properties["rotation"] = (angle*180/Math.PI).ToString(System.Globalization.CultureInfo.InvariantCulture);
+						runner.Graph.Nodes.First(n => n.DefinitionId == RunnerNodes.Straight).Properties["length"] = "230";
+					}
+					if (mixed && index == 0)
+						runner.Graph.Nodes.Single(n => n.DefinitionId == RunnerNodes.CircularPipe).Properties["outerDiameter"] = "38";
+					runners.Add(runner);
 				}
 
 				Dictionary<Guid, RunnerEvaluationResult> initialEvaluations = new();

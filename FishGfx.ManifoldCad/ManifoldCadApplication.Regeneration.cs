@@ -150,6 +150,27 @@ internal sealed partial class ManifoldCadApplication
 			);
 			return;
 		}
+		if (system.CompactRadial)
+		{
+			try
+			{
+				var profiles = CollectorProfiles(system);
+				var outlet = CadCollectorSystem.AreaPreservingOutletProfile(profiles,system.OutletProfile.WallThicknessMillimetres);
+				if (outlet != system.OutletProfile || profiles.Where((p,i) =>
+					p.ApproximateOuterRadiusMillimetres != system.Inlets[i].BranchOuterRadiusMillimetres).Any())
+				{
+					CompactCollector.Pack(system,profiles);
+					system.RecalculateBranchPaths();
+					system.CommitEdit();
+					snapshot = system.DeepClone();
+				}
+			}
+			catch (Exception error)
+			{
+				RejectCollectorRegeneration(system,error.Message);
+				return;
+			}
+		}
 		Dictionary<Guid, CadRunner> runners = new();
 		Dictionary<Guid, RunnerGraphPlan> plans = new();
 		Dictionary<Guid, string> runnerDependencyHashes = new();
@@ -482,10 +503,11 @@ internal sealed partial class ManifoldCadApplication
 				throw new OperationCanceledException("Collector regeneration was superseded.");
 			}
 			cancellationToken.ThrowIfCancellationRequested();
-			Dictionary<Guid, RunnerEvaluationResult> previewResults = new(results);
-			mainThreadActions.Enqueue(
-				() => ApplyCollectorDraftPreview(request, previewResults)
-			);
+			if (request.ExactBuild)
+			{
+				Dictionary<Guid, RunnerEvaluationResult> previewResults = new(results);
+				mainThreadActions.Enqueue(() => ApplyCollectorDraftPreview(request, previewResults));
+			}
 			if (!request.ExactBuild)
 			{
 				return new CollectorRegenerationCompletion(

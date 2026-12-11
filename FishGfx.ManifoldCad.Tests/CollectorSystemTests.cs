@@ -98,7 +98,7 @@ public sealed class CollectorSystemTests
 		Assert.All(system.Inlets, inlet => Assert.True(
 			CadPoint3.Dot(
 				inlet.LocalFrame.Tangent,
-				(-inlet.LocalFrame.Origin).Normalized()
+				new CadPoint3(1, 0, 0)
 			) > 1 - 1e-9
 		));
 	}
@@ -409,6 +409,15 @@ public sealed class CollectorSystemTests
 		Assert.Equal(system.GenerationRevision, restored.GenerationRevision);
 		Assert.Equal(system.OutletFrame, restored.OutletFrame);
 		Assert.Equal(31.75, restored.OutletTransitionSetback, 9);
+		Assert.True(restored.CompactRadial);
+		Assert.True(restored.HasG25);
+		Assert.True(restored.AutoLength);
+		var legacy = JsonNode.Parse(json)!.AsObject();
+		Assert.True(legacy["collectorSystems"]![0]!.AsObject().Remove("outletKind"));
+		var old = RunnerCollectionJson.Deserialize(legacy.ToJsonString());
+		Assert.True(old.Success);
+		Assert.Equal(CollectorOutletKind.Plain, Assert.Single(old.CollectorSystems).OutletKind);
+		Assert.Equal(system.InletClearance,restored.InletClearance);
 		Assert.Equal(
 			system.Inlets.Select(inlet => inlet.Id),
 			restored.Inlets.Select(inlet => inlet.Id));
@@ -440,11 +449,15 @@ public sealed class CollectorSystemTests
 		JsonObject collector = root["collectorSystems"]![0]!.AsObject();
 		collector["overlapLength"] = 12;
 		collector.Remove("outletTransitionSetback");
+		collector.Remove("compactRadial");
+		collector.Remove("autoLength");
+		collector.Remove("inletClearance");
 
 		RunnerCollectionLoadResult loaded = RunnerCollectionJson.Deserialize(root.ToJsonString());
 
 		Assert.True(loaded.Success, string.Join(Environment.NewLine, loaded.Errors));
 		CadCollectorSystem restored = Assert.Single(loaded.CollectorSystems);
+		Assert.False(restored.CompactRadial);
 		Assert.Equal(25.4, restored.OutletTransitionSetback, 9);
 		restored.OverlapLength = 40;
 		restored.OutletProfile = new PipeProfile(76, 2.5);

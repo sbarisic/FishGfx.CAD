@@ -198,6 +198,7 @@ fgcad_status fgcad_cfd_geometry_import_step(const char* path_utf8, fgcad_cfd_geo
 	return guarded([&]()
 	{
 		if (output == nullptr) throw std::invalid_argument("CFD geometry output is required.");
+		std::lock_guard<std::recursive_mutex> lock(xcaf_mutex);
 		auto result = std::make_unique<fgcad_cfd_geometry>();
 		Handle(XCAFApp_Application) application = XCAFApp_Application::GetApplication();
 		BinXCAFDrivers::DefineFormat(application);

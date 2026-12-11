@@ -217,6 +217,12 @@ typedef struct fgcad_collector_system_spec
 	double overlap_length;
 	double outlet_transition_setback;
 	double branch_end_handle_length;
+	/* Zero for existing free-form collectors. Positive for the packed radial merge. */
+	double compact_ring_radius;
+	double compact_lobe_radius;
+	/* Bore zero selects the plain area-preserving outlet. Dimensions are diameters and axial distances in mm. */
+	double flange_bore, flange_neck, flange_diameter, flange_pilot;
+	double flange_projection, flange_back, flange_apex, flange_shoulder;
 } fgcad_collector_system_spec;
 
 typedef enum fgcad_build_cache_flags

@@ -1,5 +1,11 @@
 namespace FishGfx.Cad;
 
+public enum CollectorOutletKind
+{
+	Plain,
+	GarrettG25,
+}
+
 public enum CollectorLayoutPreset
 {
 	Row,
@@ -89,16 +95,24 @@ public sealed class CadCollectorSystem
 
 	public CadFrame OutletFrame { get; set; } = CollectorFrameDefaults.Outlet;
 
-	// The exact collector lofts its outer and gas cut outlines directly to an
-	// area-preserving circular outlet derived from all member gas profiles. This
-	// value retains the derived diameter and supplies the outlet wall thickness.
-	// Legacy stub and merge values remain serialized for graph.json compatibility
-	// but do not create an outlet pipe.
+	// The equivalent pipe sets the merge size and wall even with a fixed turbine bore.
+	public CollectorOutletKind OutletKind { get; set; }
+	public bool HasG25 => CompactRadial && OutletKind == CollectorOutletKind.GarrettG25;
+	public double OutletBore => HasG25 ? G25Flange.Bore : 2 * OutletProfile.InnerRadiusMillimetres;
+	public double InletArea => Math.PI * Math.Pow(OutletProfile.InnerRadiusMillimetres, 2);
+	public double OutletArea => Math.PI * OutletBore * OutletBore / 4;
+
+
+	// Compact profiles use MergeLength from the inlet plane to the outlet.
+	// OutletStubLength is retained only for old projects.
 	public PipeProfile OutletProfile { get; set; } = new(63.5, 2);
 
 	public double OutletStubLength { get; set; } = 50;
 
 	public double MergeLength { get; set; } = 100;
+	public bool CompactRadial { get; set; }
+	public bool AutoLength { get; set; } = true;
+	public double InletClearance { get; set; } = 2;
 
 	public double OverlapLength { get; set; } = 12;
 
@@ -223,6 +237,9 @@ public sealed class CadCollectorSystem
 			stagedPaths[index] = path.DeepClone();
 		}
 
+		// Preserving independent world inlets changes the regular ring into a free layout.
+		CompactRadial = false;
+		OutletKind = CollectorOutletKind.Plain;
 		OutletFrame = outletFrame;
 		for (int index = 0; index < inletFrames.Length; ++index)
 		{
@@ -237,6 +254,26 @@ public sealed class CadCollectorSystem
 	{
 		CadCollectorBranchPath[] solvedPaths = Inlets.Select(inlet =>
 		{
+			if (CompactRadial)
+			{
+				// Guides describe the lobe center and its continuation through
+				// the shared chamber. The chamber is a loft, not a pipe sweep.
+				var start = inlet.LocalFrame.Origin;
+				var axis = new CadPoint3(1,0,0);
+				var join = (start with { X = 0 }).Normalized() * CompactCollector.JoinRing(this)
+					- axis * OutletTransitionSetback;
+				var a = axis * ((MergeLength - OutletTransitionSetback) / 3);
+				var b = axis * (OutletTransitionSetback / 3);
+				return new CadCollectorBranchPath
+				{
+					OuterRadiusMillimetres = inlet.BranchOuterRadiusMillimetres,
+					IsFeasible = true,
+					Spans = [
+						new() { Control1Local = start+a, Control2Local = join-a, EndLocal = join },
+						new() { Control1Local = join+b, Control2Local = -b, EndLocal = CadPoint3.Zero }
+					]
+				};
+			}
 			CadFrame worldFrame = GetWorldInletFrame(inlet);
 			return CadCollectorBranchSolver.Solve(
 				worldFrame,
@@ -275,6 +312,10 @@ public sealed class CadCollectorSystem
 			OutletProfile = OutletProfile,
 			OutletStubLength = OutletStubLength,
 			MergeLength = MergeLength,
+			CompactRadial = CompactRadial,
+			OutletKind = OutletKind,
+			AutoLength = AutoLength,
+			InletClearance = InletClearance,
 			OverlapLength = OverlapLength,
 			OutletTransitionSetback = OutletTransitionSetback,
 			BranchEndHandleLength = BranchEndHandleLength,

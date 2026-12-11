@@ -18,6 +18,8 @@ internal sealed partial class CadViewport
 			DepthWriteEnabled = true,
 		};
 
+		var scan = Reference is { Usable: true, State.Visible: true } ? Reference : null;
+		scan?.Prepare(graphics, frame, target, camera, state);
 		using RenderPass pass = frame.BeginPass(target, new RenderPassDescriptor
 		{
 			View = new RenderView(camera),
@@ -28,10 +30,17 @@ internal sealed partial class CadViewport
 			ClearColor = new Color(19, 23, 29),
 		});
 
-		pass.DrawMesh(gridMesh);
+		float gridStep = MathF.Pow(2, MathF.Round(MathF.Log2(Math.Max(1, distance) / 450)));
+		using (pass.PushModel(Matrix4x4.CreateScale(gridStep)))
+			pass.DrawMesh(gridMesh);
+
+		if (scan?.State.Display == ReferenceDisplay.Ghost) scan.Composite(pass);
+		if (scan?.State.Display == ReferenceDisplay.Solid) scan.Draw(pass);
 
 		foreach (SceneItem item in items)
 		{
+			if (Builder.Tool == BuildTool.CurveEdit && item.IsRunner) continue;
+			if (compactVisible && item.RunnerId is Guid id && replacedRunners.Contains(id)) continue;
 			using (pass.PushModel(PartDraftModel(item.PartId)))
 			{
 				pass.DrawMesh(item.Mesh);
@@ -45,7 +54,9 @@ internal sealed partial class CadViewport
 			}
 		}
 
-		if (selectedFaceMesh != null)
+		if (scan?.State.Display == ReferenceDisplay.XRay) scan.Composite(pass);
+
+		if (Builder.Tool != BuildTool.CurveEdit && selectedFaceMesh != null)
 		{
 			using (pass.PushModel(PartDraftModel(Selection.PartId)))
 			{
@@ -53,13 +64,23 @@ internal sealed partial class CadViewport
 			}
 		}
 
-		DrawPartDraftRunnerCurves(pass);
-		DrawCollectorDraftCurves(pass);
-		DrawCollectorGlyphs(pass);
-		DrawMateGlyphs(pass);
-		DrawMateCandidates(pass);
-		DrawBezierEditor(pass);
-		DrawOutletTangentArrow(pass);
+		if (Builder.Tool != BuildTool.CurveEdit)
+		{
+			DrawPartDraftRunnerCurves(pass);
+			if (!compactVisible) DrawCollectorDraftCurves(pass);
+		}
+		if (Builder.Tool == BuildTool.Move)
+		{
+			DrawCollectorGlyphs(pass);
+			DrawOutletTangentArrow(pass);
+		}
+		if (Builder.ModelOpen && Builder.Tool == BuildTool.Select)
+		{
+			DrawMateGlyphs(pass);
+			DrawMateCandidates(pass);
+		}
+		DrawConstruction(pass);
+		if (Builder.Tool == BuildTool.Select && (highlightedNodeId.HasValue || Builder.ModelOpen)) DrawBezierEditor(pass);
 		DrawDebugPickingRay(pass);
 		im3dRenderer.Draw(pass, im3dDrawData);
 
@@ -83,6 +104,10 @@ internal sealed partial class CadViewport
 		items.Clear();
 		ClearCollectorDraftMeshes();
 		selectedFaceMesh?.Dispose();
+		foreach (var tube in tubes) tube.Dispose();
+		compactMesh?.Dispose();
+		compactPrefixes?.Dispose();
+		guides?.Dispose();
 		candidateSphere.Dispose();
 		gridMesh.Dispose();
 		target?.Dispose();
@@ -146,12 +171,12 @@ internal sealed partial class CadViewport
 		CadViewportSelection selection
 	)
 	{
-		item.EdgeMesh.DefaultColor = item.IsRunner && highlightedNodeId.HasValue
+		item.EdgeMesh.DefaultColor = item.IsRunner && highlightedNodeId.HasValue && item.HighlightMeshes.ContainsKey(highlightedNodeId.Value)
 			? new Color(255, 210, 80)
 			: new Color(44, 49, 55);
 		pass.DrawMesh(item.EdgeMesh);
 
-		if (selection.PartId != item.PartId)
+		if (!selection.PartId.HasValue || selection.PartId != item.PartId)
 		{
 			return;
 		}
@@ -359,8 +384,9 @@ internal sealed partial class CadViewport
 	private static Color Shade(Color color, Vector3 normal)
 	{
 		Vector3 light = Vector3.Normalize(new Vector3(0.35f, 0.8f, 0.45f));
-		float factor = 0.35f + 0.65f * MathF.Abs(Vector3.Dot(Vector3.Normalize(normal), light));
-		return new Color((byte)(color.R * factor), (byte)(color.G * factor), (byte)(color.B * factor), color.A);
+		float diffuse = MathF.Abs(Vector3.Dot(normal, light));
+		float factor = 0.42f + 0.55f * diffuse + 0.22f * MathF.Pow(diffuse, 18);
+		return new Color((byte)Math.Min(255, color.R * factor), (byte)Math.Min(255, color.G * factor), (byte)Math.Min(255, color.B * factor), color.A);
 	}
 
 	private static Vector3 ToVector(CadPoint3 point) => new((float)point.X, (float)point.Y, (float)point.Z);

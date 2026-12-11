@@ -440,6 +440,10 @@ internal unsafe struct NativeCollectorSystemSpec
 	internal double OverlapLength;
 	internal double OutletTransitionSetback;
 	internal double BranchEndHandleLength;
+	internal double CompactRingRadius;
+	internal double CompactLobeRadius;
+	internal double FlangeBore, FlangeNeck, FlangeDiameter, FlangePilot;
+	internal double FlangeProjection, FlangeBack, FlangeApex, FlangeShoulder;
 
 	internal static NativeCollectorSystemSpec FromManaged(CadCollectorSystem system)
 	{
@@ -454,6 +458,12 @@ internal unsafe struct NativeCollectorSystemSpec
 			OverlapLength = system.OverlapLength,
 			OutletTransitionSetback = system.OutletTransitionSetback,
 			BranchEndHandleLength = system.BranchEndHandleLength,
+			FlangeBore = system.HasG25 ? G25Flange.Bore : 0,
+			FlangeNeck = G25Flange.Neck, FlangeDiameter = G25Flange.Diameter,
+			FlangePilot = G25Flange.Pilot, FlangeProjection = G25Flange.Projection,
+			FlangeBack = G25Flange.Back, FlangeApex = G25Flange.Apex, FlangeShoulder = G25Flange.Shoulder,
+			CompactRingRadius = system.CompactRadial ? CompactCollector.JoinRing(system) : 0,
+			CompactLobeRadius = system.CompactRadial ? CompactCollector.JoinBore(system) : 0,
 		};
 		CopyText(result.SystemId, system.Id.ToString("D"), 39);
 		CopyText(result.Name, system.Name, 127);

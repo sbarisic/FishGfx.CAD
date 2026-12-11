@@ -45,7 +45,8 @@ internal sealed partial class CadViewport
 
 		try
 		{
-			if (hasFrameGizmo)
+			if (EditingScan) ManipulateScan();
+			else if (hasFrameGizmo && Builder.Tool == BuildTool.Move)
 			{
 				(Im3dPose pose, Im3dInteraction interaction) = im3dContext.ManipulatePose(
 					frameGizmoId,
@@ -54,7 +55,11 @@ internal sealed partial class CadViewport
 				HandleFrameGizmoResult(pose, interaction);
 			}
 
-			SubmitSelectedBezierGizmo();
+			// A nearby axis must not steal a click on a handle or the extension marker.
+			bool curveGizmo = Builder.Tool == BuildTool.CurveEdit && Builder.Draft == null &&
+				(continuingInteraction || !inside || !selectedBezierHandle.HasValue ||
+					PickCurve(local) is not ({ Extend: true } or { Handle: not null }));
+			if (!EditingScan && (Builder.Tool == BuildTool.Select || curveGizmo)) SubmitSelectedBezierGizmo();
 		}
 		finally
 		{

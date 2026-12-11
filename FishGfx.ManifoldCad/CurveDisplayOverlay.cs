@@ -327,7 +327,9 @@ internal sealed class CurveDisplayOverlayState
 
 	internal bool TryBeginDraft()
 	{
-		if (!OverlayMatchesSelection || Overlay?.IsInvalid != false)
+		// Invalid runner spans still have editable controls. Never edit a superseded revision.
+		if (!OverlayMatchesSelection || Overlay.Identity.OwnerKind != CurveDisplayOwnerKind.RunnerBezier ||
+			Overlay.Spans.Count != 1)
 		{
 			return false;
 		}

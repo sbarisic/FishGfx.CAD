@@ -12,7 +12,7 @@ public sealed class CadLayoutTests
 	{
 		const int width = 1600;
 		const int height = 1000;
-		CadRect viewport = CadLayout.Viewport(width, height);
+		CadRect viewport = CadLayout.Viewport(width, height, true);
 		CadRect graph = CadLayout.Graph(width);
 		Vector2 viewportPoint = viewport.Minimum + new Vector2(20);
 		Vector2 graphPoint = graph.Minimum + new Vector2(20);
@@ -57,7 +57,7 @@ public sealed class CadLayoutTests
 		Vector2 restoredLayout = CadViewport.FromCameraPoint(viewport, cameraPoint);
 		Vector2 restoredNative = new(restoredLayout.X, windowHeight - restoredLayout.Y);
 
-		Assert.Equal(new Vector2(487, 90), cameraPoint);
+		Assert.Equal(new Vector2(747, 410), cameraPoint);
 		Assert.Equal(nativeCursor, restoredNative);
 	}
 

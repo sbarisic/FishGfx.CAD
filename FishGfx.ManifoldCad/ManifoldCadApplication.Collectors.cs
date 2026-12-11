@@ -15,9 +15,7 @@ internal sealed partial class ManifoldCadApplication
 		}
 		if (!project.TryCreateCollectorSystem(
 			eligible,
-			eligible.Count >= 3
-				? CollectorLayoutPreset.Radial
-				: CollectorLayoutPreset.Row,
+			CollectorLayoutPreset.Radial,
 			null,
 			evaluations,
 			out CadCollectorSystem system,
@@ -27,7 +25,7 @@ internal sealed partial class ManifoldCadApplication
 			ui.SetStatus(error, true);
 			return;
 		}
-		project.SetActiveCollector(system.Id, system.Inlets[0].Id);
+		project.SetActiveCollector(system.Id);
 		project.SetActiveRunner(system.Inlets[0].Binding.RunnerId);
 		viewport.SetActiveRunner(ActiveRunner.Id);
 		RegenerateCollectorSystem(system);
@@ -113,6 +111,7 @@ internal sealed partial class ManifoldCadApplication
 			ui.SetStatus(error, true);
 			return;
 		}
+		if (preset == CollectorLayoutPreset.Radial) project.SetActiveCollector(system.Id);
 		RegenerateCollectorSystem(project.CollectorSystems.Single(item => item.Id == system.Id));
 		RefreshUi();
 	}
@@ -177,7 +176,8 @@ internal sealed partial class ManifoldCadApplication
 				}
 				else
 				{
-					system.SetOutletFramePreservingWorldInlets(frame);
+					if (system.CompactRadial) system.OutletFrame = frame;
+					else system.SetOutletFramePreservingWorldInlets(frame);
 				}
 			},
 			evaluations,
@@ -195,7 +195,7 @@ internal sealed partial class ManifoldCadApplication
 	{
 		if (project.ActiveCollectorSystem != null)
 		{
-			UpdateCollectorDraftPreview(EnsureCollectorDraft());
+			EnsureCollectorDraft();
 			return;
 		}
 		if (selectedPart == null)
@@ -220,7 +220,14 @@ internal sealed partial class ManifoldCadApplication
 		{
 			CollectorDraftState draft = EnsureCollectorDraft();
 			draft.Frame = CadViewport.ToCadFrame(pose);
-			UpdateCollectorDraftPreview(draft);
+			viewport.SetSelectedFrame(draft.SystemId, draft.InletId, draft.Frame);
+			if (ui.InspectorOpen)
+			{
+				var system = project.ActiveCollectorSystem;
+				var inlet = system.Inlets.FirstOrDefault(i => i.Id == draft.InletId);
+				var local = inlet == null ? draft.Frame : draft.Frame.RelativeTo(system.OutletFrame);
+				ui.SetCollector(system, inlet, local.Origin, local.ToEulerDegrees());
+			}
 			return;
 		}
 		if (selectedPart == null)
@@ -245,6 +252,7 @@ internal sealed partial class ManifoldCadApplication
 		PreviewGizmoPose(pose);
 		if (project.ActiveCollectorSystem != null)
 		{
+			UpdateCollectorDraftPreview(collectorDraft);
 			CommitCollectorDraft();
 			return;
 		}
@@ -276,6 +284,12 @@ internal sealed partial class ManifoldCadApplication
 		CadCollectorSystem system = project.CollectorSystems.Single(
 			item => item.Id == draft.SystemId);
 		CadFrame outletFrame = draft.InletId.HasValue ? system.OutletFrame : draft.Frame;
+		if (system.CompactRadial)
+		{
+			draft.IsFeasible = true;
+			ui.SetCollector(system,null,draft.Frame.Origin,draft.Frame.ToEulerDegrees());
+			return;
+		}
 		Dictionary<Guid, CadCollectorBranchPath> previousPaths =
 			draft.BranchPaths.ToDictionary(pair => pair.Key, pair => pair.Value);
 		draft.BranchPaths.Clear();
@@ -285,7 +299,7 @@ internal sealed partial class ManifoldCadApplication
 		{
 			CadFrame inletFrame = branchInlet.Id == draft.InletId
 				? draft.Frame
-				: system.GetWorldInletFrame(branchInlet);
+				: outletFrame.Compose(branchInlet.LocalFrame);
 			double outerRadius = branchInlet.BranchOuterRadiusMillimetres;
 			if (branchInlet.Binding != null
 				&& evaluations.TryGetValue(
@@ -364,10 +378,9 @@ internal sealed partial class ManifoldCadApplication
 				}
 				else
 				{
-					system.SetOutletFramePreservingWorldInlets(
-						draft.Frame,
-						draft.BranchPaths
-					);
+					// The viewport Move tool moves the complete collector as a rigid unit.
+					// Numeric outlet editing still preserves world-space inlets.
+					system.OutletFrame = draft.Frame;
 				}
 				foreach (CadCollectorInlet inlet in system.Inlets)
 				{
@@ -462,6 +475,23 @@ internal sealed partial class ManifoldCadApplication
 		viewport.ClearPartDraft();
 	}
 
+	private void ChangeCollectorOutlet(CollectorOutletKind kind)
+	{
+		var active = project.ActiveCollectorSystem;
+		if (active?.CompactRadial != true || active.OutletKind == kind) return;
+		var edit = CollectorSystemTransaction.Begin(project);
+		// Changing just the outlet keeps the sealing plane, inlet frames and user-edited handles.
+		if (!edit.TryUpdate(active.Id, system =>
+		{
+			system.OutletKind = kind;
+			CompactCollector.Pack(system, CollectorProfiles(system));
+			system.RecalculateBranchPaths();
+		}, out var error) || !edit.Commit(out error))
+			ui.SetStatus(error,true);
+		else RegenerateCollectorSystem(project.ActiveCollectorSystem);
+		RefreshUi();
+	}
+
 	private void ChangeCollectorParameter(int index, double value)
 	{
 		CadCollectorSystem active = project.ActiveCollectorSystem;
@@ -470,6 +500,26 @@ internal sealed partial class ManifoldCadApplication
 			return;
 		}
 		Guid? inletId = project.View.ActiveCollectorInletId;
+		if (active.CompactRadial)
+		{
+			if (index is < 0 or > 2) return;
+			var edit = CollectorSystemTransaction.Begin(project);
+			if (!edit.TryUpdateConstrainedGeometry(active.Id, system =>
+			{
+				if (index == 0)
+				{
+					system.AutoLength = value == 0;
+					if (!system.AutoLength) system.MergeLength = value;
+				}
+				else if (index == 1) system.InletClearance = value;
+				else system.OutletProfile = system.OutletProfile with { WallThicknessMillimetres = value };
+				CompactCollector.Pack(system, CollectorProfiles(system));
+			},evaluations,out string failure) || !edit.Commit(out failure))
+				ui.SetStatus(failure,true);
+			else RegenerateCollectorSystem(project.ActiveCollectorSystem);
+			RefreshUi();
+			return;
+		}
 		if (!inletId.HasValue && index == 2)
 		{
 			RefreshUi();
@@ -527,12 +577,23 @@ internal sealed partial class ManifoldCadApplication
 		RefreshUi();
 	}
 
+	private RunnerSectionProfile[] CollectorProfiles(CadCollectorSystem system)
+	{
+		return system.Inlets.Select(i =>
+		{
+			var runner = project.Runners.Single(r => r.Id == i.Binding.RunnerId);
+			var plan = project.PlanRunner(runner);
+			if (!plan.Success) throw new InvalidOperationException(string.Join(" ",plan.Diagnostics.Select(d => d.Message)));
+			return plan.Features[^1].OutputProfile;
+		}).ToArray();
+	}
+
 	private void RegenerateCollectorSystem(
 		CadCollectorSystem system,
 		bool exactBuild = false
 	)
 	{
-		if (!autoMode)
+		if (!autoMode || autoBuilder)
 		{
 			QueueCollectorRegeneration(system, exactBuild);
 			return;

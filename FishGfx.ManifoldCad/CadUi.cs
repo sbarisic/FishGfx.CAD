@@ -13,12 +13,11 @@ internal sealed partial class CadUi : IDisposable
 	private readonly FishUIGraphicsBackend graphics;
 	private readonly FishUIInputAdapter input;
 	private readonly FishUIRuntime ui;
-	private readonly Panel toolbar;
+
 	private readonly Panel modelPanel;
 	private readonly Panel inspectorPanel;
 	private readonly TreeView modelTree;
 	private readonly Label inspectorTitle;
-	private readonly WrappedLabel statusLabel;
 	private readonly Textbox mateName;
 	private readonly Textbox runnerName;
 	private readonly NumericUpDown[] translation = new NumericUpDown[3];
@@ -28,6 +27,7 @@ internal sealed partial class CadUi : IDisposable
 	private bool collectorEditing;
 	private ManifoldProject currentProject;
 	private bool synchronizing;
+	private bool controlsReady;
 	private bool disposed;
 
 	internal CadUi(RenderWindow window)
@@ -40,34 +40,29 @@ internal sealed partial class CadUi : IDisposable
 		ui = new FishUIRuntime(settings, graphics, input, new NullFishUIEvents(), graphics.FileSystem);
 		ui.Init();
 		settings.LoadTheme("data/themes/gwen.yaml");
+		settings.ImgTreeBackground = null;
+		settings.CurrentTheme.Colors.Background = new global::FishUI.FishColor(23, 30, 39);
+		settings.CurrentTheme.Colors.Foreground = new global::FishUI.FishColor(216, 225, 233);
+		settings.CurrentTheme.Colors.Accent = new global::FishUI.FishColor(156, 98, 21);
 
-		toolbar = new Panel
-		{
-			ID = "cadToolbar",
-			Position = Absolute(0, 0),
-			Size = new Vector2(window.Width, CadLayout.ToolbarHeight),
-			Variant = PanelVariant.Dark,
-		};
-		CreateToolbarButton("Import STEP", 10, () => OpenFile("*.step", FilePickerMode.Open, ImportRequested));
-		CreateToolbarButton("Replace", 102, () => OpenFile("*.step", FilePickerMode.Open, ReplaceRequested));
-		CreateToolbarButton("Open Project", 173, () => OpenFile("*.fgcad", FilePickerMode.Open, OpenProjectRequested));
-		CreateToolbarButton("Save Project", 279, () => OpenFile("*.fgcad", FilePickerMode.Save, SaveProjectRequested));
-		CreateToolbarButton("Export STEP", 385, () => OpenFile("*.step", FilePickerMode.Save, ExportRequested));
-		CreateToolbarButton("Export Gas", 484, () => OpenFile("*.step", FilePickerMode.Save, ExportGasRequested));
-		CreateToolbarButton("Export CFD", 576, () => OpenFile("*.fggas", FilePickerMode.Save, ExportCfdRequested));
-		CreateToolbarButton("Fit", 668, () => FitRequested?.Invoke());
-		CreateToolbarButton("Ortho", 711, () => OrthographicRequested?.Invoke());
-		CreateToolbarButton("Top", 768, () => ViewRequested?.Invoke(CadStandardView.Top));
-		CreateToolbarButton("Front", 811, () => ViewRequested?.Invoke(CadStandardView.Front));
-		CreateToolbarButton("Right", 868, () => ViewRequested?.Invoke(CadStandardView.Right));
-		CreateToolbarButton("Gizmo", 925, () => GizmoModeRequested?.Invoke());
-		CreateToolbarButton("Pick Ray", 982, () => PickingRayDebugRequested?.Invoke());
-		CreateToolbarButton("Add Node", 1060, () => AddNodeRequested?.Invoke());
-		CreateToolbarButton("Row", 1145, () => CollectorPresetRequested?.Invoke(CollectorLayoutPreset.Row));
-		CreateToolbarButton("Circular", 1188, () => CollectorPresetRequested?.Invoke(CollectorLayoutPreset.Radial));
-		CreateToolbarButton("Staggered", 1266, () => CollectorPresetRequested?.Invoke(CollectorLayoutPreset.Staggered));
-		ui.AddControl(toolbar);
-
+		commands["Import STEP"] = () => OpenFile("*.step", FilePickerMode.Open, ImportRequested);
+		commands["Replace"] = () => OpenFile("*.step", FilePickerMode.Open, ReplaceRequested);
+		commands["Open Project"] = () => OpenFile("*.fgcad", FilePickerMode.Open, OpenProjectRequested);
+		commands["Save Project"] = () => OpenFile("*.fgcad", FilePickerMode.Save, SaveProjectRequested);
+		commands["Export STEP"] = () => OpenFile("*.step", FilePickerMode.Save, ExportRequested);
+		commands["Export Gas"] = () => OpenFile("*.step", FilePickerMode.Save, ExportGasRequested);
+		commands["Export CFD"] = () => OpenFile("*.fggas", FilePickerMode.Save, ExportCfdRequested);
+		commands["Fit"] = () => FitRequested?.Invoke();
+		commands["Ortho"] = () => OrthographicRequested?.Invoke();
+		commands["Top"] = () => ViewRequested?.Invoke(CadStandardView.Top);
+		commands["Front"] = () => ViewRequested?.Invoke(CadStandardView.Front);
+		commands["Right"] = () => ViewRequested?.Invoke(CadStandardView.Right);
+		commands["Gizmo"] = () => GizmoModeRequested?.Invoke();
+		commands["Pick Ray"] = () => PickingRayDebugRequested?.Invoke();
+		commands["Add Node"] = () => AddNodeRequested?.Invoke();
+		commands["Row"] = () => CollectorPresetRequested?.Invoke(CollectorLayoutPreset.Row);
+		commands["Circular"] = () => CollectorPresetRequested?.Invoke(CollectorLayoutPreset.Radial);
+		commands["Staggered"] = () => CollectorPresetRequested?.Invoke(CollectorLayoutPreset.Staggered);
 		modelPanel = new Panel
 		{
 			ID = "cadModelPanel",
@@ -258,16 +253,29 @@ internal sealed partial class CadUi : IDisposable
 		};
 		inspectorPanel.AddChild(inspectorTitle);
 		CreateTransformControls();
+		placementControls = inspectorPanel.GetAllChildren(false).Where(c => c != inspectorTitle).ToArray();
 		CreateParameterControls();
-		statusLabel = new WrappedLabel
-		{
-			Text = "Ready",
-			Position = new Vector2(16, 690),
-			Size = new Vector2(CadLayout.RightWidth - 32, 150),
-		};
-		inspectorPanel.AddChild(statusLabel);
+		CreateOutletSelector();
 		ui.AddControl(inspectorPanel);
 
+		CreateReferenceControls();
+		foreach (var panel in new[] { modelPanel, inspectorPanel, referencePanel })
+		{
+			panel.Visible = false;
+			panel.Color = new global::FishUI.FishColor(37, 46, 57, 248);
+			foreach (var control in panel.GetAllChildren(false))
+			{
+				if (control is NumericUpDown number)
+					number.InternalTextbox.Color = new global::FishUI.FishColor(58, 71, 86);
+				if (control is Textbox or Button) control.Color = new global::FishUI.FishColor(65, 78, 93);
+				if (control is Label or Button)
+					control.SetColorOverride("Text", new global::FishUI.FishColor(219, 228, 238));
+				if (panel == modelPanel && control.Position.Y >= 540)
+					modelOffsets.Add((control, control.Position.Y - 480));
+			}
+		}
+		commands["Rebuild"] = () => RebuildExactRequested?.Invoke();
+		commands["Save Draft"] = () => OpenFile("*.fgcad", FilePickerMode.Save, SaveDraftRequested);
 		Resize(window.Width, window.Height);
 		window.Resized += OnResize;
 	}
@@ -329,19 +337,39 @@ internal sealed partial class CadUi : IDisposable
 
 	internal void BeginFrame()
 	{
+		controlsReady = false;
 		input.BeginFrame();
 	}
 
-	internal void Update(float deltaTime, float time)
+	internal void Update(float deltaTime, float time, bool menuCapturedInput)
 	{
-		ui.TickUpdate(deltaTime, time);
+		if (!HasPanels) return;
+
+		// TickUpdate prepares the draw list even when the HUD owns the opening click.
+		bool enabled = input.Enabled;
+		if (menuCapturedInput) input.Enabled = false;
+		try
+		{
+			ui.TickUpdate(deltaTime, time);
+			controlsReady = true;
+		}
+		finally
+		{
+			input.Enabled = enabled;
+		}
 	}
 
 	internal void Render(RenderPass pass, float deltaTime, float time)
 	{
+		// Selection can reveal a panel after this frame's UI update.
+		if (!controlsReady || !HasPanels) return;
 		using (graphics.UseRenderPass(pass, pass.View, pass.State))
 		{
-			ui.TickDraw(deltaTime, time);
+			var font = ui.Settings.FontTextboxDefault;
+			var previous = font.Color;
+			if (!Modal) font.Color = new global::FishUI.FishColor(224, 232, 241);
+			try { ui.TickDraw(deltaTime, time); }
+			finally { font.Color = previous; }
 		}
 	}
 
@@ -420,6 +448,7 @@ internal sealed partial class CadUi : IDisposable
 	{
 		synchronizing = true;
 		collectorEditing = false;
+		Placement(true);
 		inspectorTitle.Text = part == null ? "INSPECTOR" : "PART: " + part.Name;
 		translation[0].Value = (float)position.X;
 		translation[1].Value = (float)position.Y;
@@ -430,7 +459,7 @@ internal sealed partial class CadUi : IDisposable
 		synchronizing = false;
 	}
 
-	internal void SetNode(RunnerNode node)
+	internal void SetNode(RunnerNode node, bool endpointConstrained = false)
 	{
 		synchronizing = true;
 		collectorEditing = false;
@@ -439,8 +468,10 @@ internal sealed partial class CadUi : IDisposable
 		{
 			parameters[index].Visible = false;
 			parameterLabels[index].Visible = false;
+			parameters[index].Disabled = false;
 		}
 
+		Placement(node == null);
 		if (node != null)
 		{
 			inspectorTitle.Text = RunnerNodes.TryGet(node.DefinitionId, out RunnerNodeDefinition definition)
@@ -483,6 +514,7 @@ internal sealed partial class CadUi : IDisposable
 			for (int index = 0; index < fields.Length; index++)
 			{
 				parameterLabels[index].Text = fields[index].Label;
+				parameters[index].Disabled = endpointConstrained && index > 0;
 				parameterLabels[index].Visible = true;
 				parameters[index].Visible = true;
 				parameters[index].Value = node.Properties.TryGetValue(fields[index].Name, out string text)
@@ -535,13 +567,8 @@ internal sealed partial class CadUi : IDisposable
 
 	internal void SetStatus(string text, bool error = false)
 	{
-		statusLabel.Text = text;
-		statusLabel.SetColorOverride(
-			"Text",
-			error
-				? new global::FishUI.FishColor(150, 35, 35)
-				: new global::FishUI.FishColor(30, 105, 60)
-		);
+		Status = text ?? string.Empty;
+		Error = error;
 	}
 
 	public void Dispose()
@@ -555,24 +582,6 @@ internal sealed partial class CadUi : IDisposable
 		window.Resized -= OnResize;
 		input.Dispose();
 		graphics.Dispose();
-	}
-
-	private void CreateToolbarButton(string text, float x, Action action)
-	{
-		Button button = new()
-		{
-			Position = new Vector2(x, 8),
-			Size = new Vector2(text.Length * 7 + 18, 32),
-			Text = text,
-		};
-		button.OnButtonPressed += (_, mouseButton, _) =>
-		{
-			if (mouseButton == global::FishUI.FishMouseButton.Left)
-			{
-				action();
-			}
-		};
-		toolbar.AddChild(button);
 	}
 
 	private void CreateTransformControls()
@@ -636,7 +645,11 @@ internal sealed partial class CadUi : IDisposable
 			{
 				if (!synchronizing)
 				{
-					if (collectorEditing)
+					if (PendingPipe != null)
+					{
+						UpdatePipe(captured, value);
+					}
+					else if (collectorEditing)
 					{
 						CollectorParameterChanged?.Invoke(captured, value);
 					}
@@ -672,6 +685,7 @@ internal sealed partial class CadUi : IDisposable
 		};
 		dialog.OnFileConfirmed += (_, path) => callback?.Invoke(path);
 		ui.AddControl(dialog);
+		ui.SetModalControl(dialog);
 	}
 
 	private void OnResize(object sender, WindowResizeEventArgs args)
@@ -682,10 +696,12 @@ internal sealed partial class CadUi : IDisposable
 	private void Resize(int width, int height)
 	{
 		ui.Resized(width, height);
-		toolbar.Size = new Vector2(width, CadLayout.ToolbarHeight);
+		modelTree.Size = new Vector2(224, Math.Clamp(height - 400, 110, 480));
+		foreach (var (control, offset) in modelOffsets) control.Position = new Vector2(control.Position.X, offset + modelTree.Size.Y);
 		modelPanel.Size = new Vector2(CadLayout.LeftWidth, height - CadLayout.ToolbarHeight);
+		referencePanel.Position = Absolute(width - CadLayout.RightWidth, CadLayout.ToolbarHeight);
 		inspectorPanel.Position = Absolute(width - CadLayout.RightWidth, CadLayout.ToolbarHeight);
-		inspectorPanel.Size = new Vector2(CadLayout.RightWidth, height - CadLayout.ToolbarHeight);
+		inspectorPanel.Size = new Vector2(CadLayout.RightWidth, Math.Min(inspectorPanel.Size.Y, height - CadLayout.ToolbarHeight));
 	}
 
 	private static global::FishUI.FishUIPosition Absolute(float x, float y)

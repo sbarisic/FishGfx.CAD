@@ -350,7 +350,8 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 		CadRunner runner,
 		RunnerGraphPlan plan,
 		CadKernelException exception,
-		nuint evaluatedCount
+		nuint evaluatedCount,
+		IReadOnlyList<RunnerFeature> recoveryFeatures
 	)
 	{
 		Guid? nodeId = evaluatedCount < (nuint)plan.Features.Count
@@ -362,6 +363,7 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 			OutputNodeId = plan.OutputNodeId,
 			EditRevision = plan.EditRevision,
 			GenerationStamp = plan.GenerationStamp,
+			RecoveryFeatures = recoveryFeatures,
 			Diagnostics = new[]
 			{
 				new CadDiagnostic("RUN051", exception.Message, CadDiagnosticSeverity.Error, nodeId),
@@ -379,6 +381,7 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 		NativeRunnerProfile startProfile = NativeRunnerProfile.FromManaged(plan.StartProfile);
 
 		nuint evaluatedCount = 0;
+		CadKernelException failure = null;
 		try
 		{
 			unsafe
@@ -400,12 +403,12 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 		}
 		catch (CadKernelException exception)
 		{
-			return EvaluationFailure(runner, plan, exception, evaluatedCount);
+			failure = exception;
 		}
 
 		List<RunnerFeature> features = new(evaluated.Length);
 		RunnerSectionProfile activeProfile = plan.StartProfile;
-		for (int index = 0; index < evaluated.Length; ++index)
+		for (int index = 0; index < checked((int)evaluatedCount); ++index)
 		{
 			RunnerFeatureSpec specification = plan.Features[index];
 			NativeRunnerFeature native = evaluated[index];
@@ -428,6 +431,14 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 				native.Control2.ToManaged()
 			));
 			activeProfile = outputProfile;
+		}
+
+		if (failure != null)
+		{
+			// Native evaluation publishes each completed feature before advancing the count.
+			// Keep its exact prefix and reconstruct only the unvalidated suffix for editing.
+			var recovery = RunnerEditPreview.Complete(plan, features);
+			return EvaluationFailure(runner, plan, failure, evaluatedCount, recovery);
 		}
 
 		RunnerFeatureChain chain = new(
@@ -904,6 +915,15 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 				out NativePoint3 maximum
 			), "Copy tessellation");
 
+			var polylines = edges.Select(edge => new CadEdgePolyline(
+				edge.TopologyId,
+				edge.Kind,
+				edgePoints
+					.Skip(checked((int)edge.FirstPoint))
+					.Take(checked((int)edge.PointCount))
+					.Select(point => point.ToManaged())
+					.ToArray()
+			)).ToArray();
 			return new CadTessellation
 			{
 				Vertices = vertices.Select(vertex => new CadMeshVertex(
@@ -934,15 +954,8 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 						Sources = faceSources,
 					};
 				}).ToArray(),
-				Edges = edges.Select(edge => new CadEdgePolyline(
-					edge.TopologyId,
-					edge.Kind,
-					edgePoints
-						.Skip(checked((int)edge.FirstPoint))
-						.Take(checked((int)edge.PointCount))
-						.Select(point => point.ToManaged())
-						.ToArray()
-				)).ToArray(),
+				Edges = polylines.Where(e => e.Kind != CadTopologyKind.ClosedProfile).ToArray(),
+				ProfileEdges = polylines.Where(e => e.Kind == CadTopologyKind.ClosedProfile).ToArray(),
 				Minimum = minimum.ToManaged(),
 				Maximum = maximum.ToManaged(),
 			};

@@ -141,12 +141,9 @@ public sealed partial class CollectorSystemTransaction
 			});
 		}
 
-		ApplyInitialLayout(candidate, preset, runnerEndFrames);
-		SeedTerminalHandles(
-			candidate,
-			authoritativeEvaluations,
-			preset == CollectorLayoutPreset.Radial
-		);
+		if (preset == CollectorLayoutPreset.Radial) PackRadial(candidate, authoritativeEvaluations);
+		else ApplyInitialLayout(candidate, preset, runnerEndFrames);
+		SeedTerminalHandles(candidate, authoritativeEvaluations);
 		ResolveCollectorBranchPaths(candidate, authoritativeEvaluations);
 		if (!ValidateSystem(candidate, stagedGraphs, out error))
 		{
@@ -178,12 +175,9 @@ public sealed partial class CollectorSystemTransaction
 			return false;
 		}
 		CadCollectorSystem backup = system.DeepClone();
-		ApplyPreset(system, preset);
-		SeedTerminalHandles(
-			system,
-			authoritativeEvaluations,
-			preset == CollectorLayoutPreset.Radial
-		);
+		if (preset == CollectorLayoutPreset.Radial) PackRadial(system, authoritativeEvaluations);
+		else ApplyPreset(system, preset);
+		SeedTerminalHandles(system, authoritativeEvaluations);
 		ResolveCollectorBranchPaths(system, authoritativeEvaluations);
 		if (!ValidateSystem(system, stagedGraphs, out error))
 		{
