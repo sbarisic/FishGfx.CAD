@@ -15,6 +15,19 @@ internal sealed partial class CadViewport
 	private Vector3 bezierDragPlaneNormal;
 	private Vector3 bezierDragIntersection;
 	private CadPoint3 bezierDragPoint;
+	private Vector2 curveMouseStart;
+	internal bool LocalAxes;
+	internal Func<BezierDraftState, RunnerPathPointKind, CadPoint3, bool> MoveCurve;
+	internal RunnerPathPointKind? SelectedHandle { get => selectedBezierHandle; set => selectedBezierHandle = value; }
+	internal void FrameCurve(CadPoint3 center, double radius)
+	{
+		focus = center.ToVector3();
+		distance = (float)Math.Max(30, radius*3);
+	}
+	internal CadPoint3 ViewDelta(int x, int y) => CadPoint3.FromVector3(camera.WorldRightNormal*x + camera.WorldUpNormal*y);
+	private bool MoveHandle(RunnerPathPointKind kind, CadPoint3 point) =>
+		Builder.Tool == BuildTool.CurveEdit && MoveCurve != null
+			? MoveCurve(bezierDraft,kind,point) : bezierDraft.MoveWorldPoint(kind,point);
 
 	internal event Action<BezierDraftState> BezierCommitRequested;
 	internal event Action BezierDraftCancelled;
@@ -65,6 +78,9 @@ internal sealed partial class CadViewport
 
 	internal void EndBezierDraft()
 	{
+		PullParameter=null;
+		Snap.Clear();
+		SnapGuide=null;
 		curveOverlayState.EndDraft();
 		bezierDraft = null;
 		activeBezierHandle = null;
@@ -129,6 +145,7 @@ internal sealed partial class CadViewport
 		activeBezierHandle = pointKind;
 		selectedBezierHandle = pointKind;
 		BezierDraftPreviewChanged?.Invoke(bezierDraft, pointKind);
+		curveMouseStart = previousMouse;
 		bezierDragPoint = bezierDraft.Point(pointKind);
 		bezierDragPlanePoint = ToVector(bezierDragPoint);
 		bezierDragPlaneNormal = Vector3.Normalize(focus - camera.Position);
@@ -162,7 +179,8 @@ internal sealed partial class CadViewport
 		}
 		Vector3 delta = intersection - bezierDragIntersection;
 		bool wasDirty = bezierDraft.IsDirty;
-		bool changed = bezierDraft.MoveWorldPoint(
+		if (!wasDirty && Vector2.DistanceSquared(mouse, curveMouseStart) < 9) return;
+		bool changed = MoveHandle(
 			activeBezierHandle.Value,
 			bezierDragPoint + CadPoint3.FromVector3(delta));
 		if (changed)

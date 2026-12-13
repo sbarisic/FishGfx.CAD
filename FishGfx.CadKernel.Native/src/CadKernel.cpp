@@ -1,4 +1,5 @@
 #include "FishGfxCadKernel.h"
+#include "RunnerSewingTolerance.h"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,10 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <NCollection_IndexedMap.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -35,6 +40,7 @@
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
@@ -128,6 +134,7 @@
 #include <gp_Ax2.hxx>
 #include <gp_Ax3.hxx>
 #include <gp_Circ.hxx>
+#include <gp_Elips.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
@@ -138,6 +145,15 @@
 namespace
 {
 thread_local std::string last_error;
+constexpr const char* build_identity =
+	"abi=16;builder=runner-sew-2;runner-gas=1;collector-sew-6;collector-gas=5;collector-branch-solver-1;transactional-publish=1;occt=8.0.0;sewing=3;";
+
+uint64_t elapsed_us(std::chrono::steady_clock::time_point start)
+{
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		std::chrono::steady_clock::now() - start).count());
+}
+
 constexpr double pi = 3.14159265358979323846;
 
 void append_native_log(const std::string& level, const std::string& message) noexcept
@@ -277,6 +293,7 @@ struct runner_record
 {
 	std::string id;
 	std::string name;
+	bool standalone_validated{};
 	std::string geometry_key;
 	TopoDS_Shape shape;
 	TopoDS_Shape gas_shape;
@@ -302,6 +319,8 @@ struct collector_record
 	TopoDS_Shape branch_gas_shape;
 	std::vector<TopoDS_Shape> branch_gas_interface_shapes;
 	TopoDS_Shape gas_shape;
+	// One successful overlap certificate per inlet, scoped to this exact branch body.
+	std::vector<std::pair<std::string, bool>> overlaps;
 	std::string branch_gas_key;
 	std::string gas_key;
 	std::vector<TopoDS_Face> gas_outlet_faces;
@@ -1195,8 +1214,18 @@ struct fgcad_tessellation
 	fgcad_point3 maximum{};
 };
 
+struct flange_finish_cache
+{
+	TopoDS_Shape solid;
+	std::vector<TopoDS_Shape> inputs;
+	uint64_t source_revision{};
+	fgcad_flange_finish metrics{};
+	std::vector<gp_Pnt> centers;
+};
+
 struct fgcad_document
 {
+	flange_finish_cache finish;
 	std::unordered_map<std::string, part_record> parts;
 	std::unordered_map<std::string, runner_record> runners;
 	std::unordered_map<std::string, collector_record> collectors;
@@ -1217,6 +1246,7 @@ struct fgcad_document
 	std::unordered_map<std::string, fgcad_build_metrics> build_metrics;
 	std::unordered_map<std::string, fgcad_tessellation> tessellation_cache;
 	std::deque<std::string> tessellation_cache_order;
+	bool batch_worker{};
 	uint64_t source_geometry_revision{};
 };
 
@@ -1420,7 +1450,51 @@ std::unique_ptr<fgcad_tessellation> tessellate(
 	return result;
 }
 
+static std::string runner_section_key(const fgcad_document* document,
+	const fgcad_runner_feature* features, size_t first, size_t last)
+{
+	std::ostringstream key;
+	key << build_identity << "sourceRevision="
+		<< document->source_geometry_revision << ';'
+		<< std::hexfloat << (last - first) << '|';
+	auto append_point = [&](const fgcad_point3& value)
+	{
+		key << value.x << ',' << value.y << ',' << value.z << ';';
+	};
+	auto append_frame = [&](const fgcad_frame& value)
+	{
+		append_point(value.origin);
+		append_point(value.tangent);
+		append_point(value.normal);
+	};
+	auto append_profile = [&](const fgcad_runner_profile& value)
+	{
+		key << static_cast<int>(value.kind) << ':';
+		key.write(value.mate_id, sizeof(value.mate_id));
+		key << ':' << value.outer_diameter << ':' << value.wall_thickness
+			<< ':' << value.equivalent_radius << ';';
+	};
+	for (size_t index = first; index < last; ++index)
+	{
+		const fgcad_runner_feature& feature = features[index];
+		key << static_cast<int>(feature.kind) << ':';
+		key.write(feature.source_node_id, sizeof(feature.source_node_id));
+		key << ';';
+		append_frame(feature.entry_frame);
+		append_frame(feature.exit_frame);
+		append_profile(feature.input_profile);
+		append_profile(feature.output_profile);
+		append_point(feature.center);
+		append_point(feature.control1);
+		append_point(feature.control2);
+		key << feature.length << ':' << feature.radius << ':'
+			<< feature.sweep_radians << ':' << feature.rotation_radians << '|';
+	}
+	return key.str();
+}
+
 #include "CadKernel.Curves.inl"
+#include "CadKernel.Fillets.inl"
 }
 
 extern "C"
@@ -1440,6 +1514,8 @@ extern "C"
 #include "CadKernel.Metrics.inl"
 
 #include "CadKernel.Persistence.inl"
+#include "CadKernel.FinishApi.inl"
+#include "CadKernel.Turbo.inl"
 
 
 }

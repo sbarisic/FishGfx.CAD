@@ -165,6 +165,7 @@ internal sealed partial class ManifoldCadApplication
 		BezierDraftState draft,
 		RunnerPathPointKind pointKind)
 	{
+		if (builder.Tool==BuildTool.CurveEdit) return;
 		bezierInspectorProperties = pointKind switch
 		{
 			RunnerPathPointKind.Control1 => new[] { "startHandleLength" },
@@ -187,6 +188,15 @@ internal sealed partial class ManifoldCadApplication
 			return;
 		}
 
+		if (curveSession != null && ReferenceEquals(draft, curveDrag))
+		{
+			var session = curveSession;
+			viewport.EndBezierDraft();
+			curveSession = null;
+			curveDrag = null;
+			CommitSession(session);
+			return;
+		}
 		draft.Commit(node);
 		viewport.EndBezierDraft();
 		CommitRunnerOrSystemEdit(runner);
@@ -200,6 +210,8 @@ internal sealed partial class ManifoldCadApplication
 
 	private void RestoreCommittedBezierDraft()
 	{
+		curveSession = null;
+		curveDrag = null;
 		viewport.EndBezierDraft();
 		if (ActiveRunner?.ExactBuild.Snapshot.IsCurrent == true)
 		{

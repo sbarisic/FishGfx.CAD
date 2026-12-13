@@ -299,45 +299,7 @@ fgcad_status fgcad_document_build_runner(
 		};
 		auto section_key = [&](size_t first, size_t last)
 		{
-			std::ostringstream key;
-			key << "abi=11;builder=runner-sew-2.runner-gas-1.collector-sew-6.collector-gas-5.collector-branch-solver-1.transactional-publish-1;occt=8.0.0;"
-				<< "sewing=2;sourceRevision="
-				<< document->source_geometry_revision << ';'
-				<< std::hexfloat << (last - first) << '|';
-			auto append_point = [&](const fgcad_point3& value)
-			{
-				key << value.x << ',' << value.y << ',' << value.z << ';';
-			};
-			auto append_frame = [&](const fgcad_frame& value)
-			{
-				append_point(value.origin);
-				append_point(value.tangent);
-				append_point(value.normal);
-			};
-			auto append_profile = [&](const fgcad_runner_profile& value)
-			{
-				key << static_cast<int>(value.kind) << ':';
-				key.write(value.mate_id, sizeof(value.mate_id));
-				key << ':' << value.outer_diameter << ':' << value.wall_thickness
-					<< ':' << value.equivalent_radius << ';';
-			};
-			for (size_t index = first; index < last; ++index)
-			{
-				const fgcad_runner_feature& feature = features[index];
-				key << static_cast<int>(feature.kind) << ':';
-				key.write(feature.source_node_id, sizeof(feature.source_node_id));
-				key << ';';
-				append_frame(feature.entry_frame);
-				append_frame(feature.exit_frame);
-				append_profile(feature.input_profile);
-				append_profile(feature.output_profile);
-				append_point(feature.center);
-				append_point(feature.control1);
-				append_point(feature.control2);
-				key << feature.length << ':' << feature.radius << ':'
-					<< feature.sweep_radians << ':' << feature.rotation_radians << '|';
-			}
-			return key.str();
+			return runner_section_key(document, features, first, last);
 		};
 
 		auto require_wire = [](const TopoDS_Shape& shape, const char* description)
@@ -731,6 +693,8 @@ fgcad_status fgcad_document_build_runner(
 				document->staged_runners[value.id] = std::move(value);
 				return;
 			}
+			if (document->staged_runner_id.empty())
+				document->runner_build_cache[value.id] = value;
 			document->runners[value.id] = std::move(value);
 			if (!document->staged_runner_id.empty())
 			{
@@ -769,6 +733,7 @@ fgcad_status fgcad_document_build_runner(
 			previous_cache = &previous_cache_iterator->second;
 		}
 		if (previous_cache != nullptr
+			&& (!document->staged_collector_id.empty() || previous_cache->standalone_validated)
 			&& previous_cache->geometry_key == replacement.geometry_key
 			&& previous_cache->gas_key == replacement.gas_key
 			&& !previous_cache->gas_shape.IsNull())
@@ -777,7 +742,6 @@ fgcad_status fgcad_document_build_runner(
 			replacement.name = require_text(runner_name, "runner_name");
 			metrics.cache_flags |= FGCAD_CACHE_RUNNER_SOLID;
 			trace("runnerCacheHit");
-			document->runner_build_cache[replacement.id] = replacement;
 			log_timing();
 			store_replacement(std::move(replacement));
 			return FGCAD_STATUS_OK;
@@ -953,16 +917,11 @@ fgcad_status fgcad_document_build_runner(
 		{
 			throw std::runtime_error("The runner wall thickness is unavailable for sewing validation.");
 		}
-		double selected_tolerance = std::max({
-			Precision::Confusion(),
-			maximum_source_tolerance * 2.0,
-			local_scale * 1.0e-10
-		});
+		const auto tolerance = fgcad_detail::runner_sewing_tolerance(
+			maximum_source_tolerance, local_scale, minimum_wall, Precision::Confusion());
+		const double selected_tolerance = tolerance.value;
 		metrics.selected_tolerance = selected_tolerance;
-		double tolerance_ceiling = std::min(
-			minimum_wall * 0.05,
-			std::max(1.0e-4, local_scale * 2.0e-5));
-		if (selected_tolerance > tolerance_ceiling)
+		if (!tolerance.valid)
 		{
 			throw std::runtime_error(
 				"The runner boundaries require a sewing tolerance that exceeds the wall-scale safety limit; "
@@ -970,7 +929,7 @@ fgcad_status fgcad_document_build_runner(
 					+ "; sourceTolerance=" + std::to_string(maximum_source_tolerance)
 					+ "; localScale=" + std::to_string(local_scale)
 					+ "; minimumWall=" + std::to_string(minimum_wall)
-					+ "; ceiling=" + std::to_string(tolerance_ceiling) + ".");
+					+ "; ceiling=" + std::to_string(tolerance.ceiling) + ".");
 		}
 
 		// Adjacent sections are constructed from the preceding section's actual
@@ -1038,7 +997,9 @@ fgcad_status fgcad_document_build_runner(
 			throw std::runtime_error("The sewn runner shell could not be consistently oriented.");
 		}
 		TopoDS_Shape result = oriented_solid;
-		bool geometric_controls = document->staged_collector_id.empty();
+		// A bounded join must pass the complete individual B-rep checks even
+		// when building a member of a staged collector.
+		const bool geometric_controls = tolerance.bounded || document->staged_collector_id.empty();
 		if (geometric_controls)
 		{
 			BRepClass3d_SolidClassifier infinite_classifier(result);
@@ -1105,6 +1066,7 @@ fgcad_status fgcad_document_build_runner(
 				std::chrono::steady_clock::now() - validation_start).count());
 		++metrics.validation_count;
 
+		auto runner_gas_start = std::chrono::steady_clock::now();
 		auto gas_start_builder = BRepBuilderAPI_MakeFace(
 			replacement.start_boundary.inner,
 			true);
@@ -1215,7 +1177,7 @@ fgcad_status fgcad_document_build_runner(
 		BRepGProp::VolumeProperties(gas_solid, gas_properties);
 		if (gas_infinite_classifier.State() != TopAbs_OUT
 			|| !(std::abs(gas_properties.Mass()) > Precision::Confusion())
-			|| !BRepCheck_Analyzer(gas_solid, true, true).IsValid())
+			|| !BRepCheck_Analyzer(gas_solid, true, !document->batch_worker).IsValid())
 		{
 			throw std::runtime_error(
 				"The runner gas domain is not one valid, positively oriented solid.");
@@ -1248,7 +1210,9 @@ fgcad_status fgcad_document_build_runner(
 		}
 		replacement.gas_shape = gas_solid;
 		++metrics.validation_count;
+		metrics.runner_gas_us = elapsed_us(runner_gas_start);
 		trace("runnerGasDomain");
+		auto provenance_start = std::chrono::steady_clock::now();
 
 		auto mapped_face = [&](const TopoDS_Face& face)
 		{
@@ -1284,15 +1248,114 @@ fgcad_status fgcad_document_build_runner(
 		trace("resultSurfaceRemap");
 		trace("finalValidation");
 
+		metrics.provenance_us = elapsed_us(provenance_start);
+		replacement.standalone_validated = geometric_controls;
 		replacement.shape = result;
 		for (runner_source& source : replacement.sources)
 		{
 			source.kind = FGCAD_SOURCE_RUNNER_NODE;
 			source.owner_id = replacement.id;
 		}
-		document->runner_build_cache[replacement.id] = replacement;
 		log_timing();
 		store_replacement(std::move(replacement));
+		return FGCAD_STATUS_OK;
+	});
+}
+
+// Snapshot only the referenced profiles. No worker may mutate the live document,
+// an XCAF owner, or another runner's geometry. Jobs are joined before staging.
+fgcad_status fgcad_document_build_members(
+	fgcad_document* document, const fgcad_member_job* jobs, size_t count,
+	const fgcad_runner_feature* features, size_t feature_count, uint32_t workers)
+{
+	return guarded([&]()
+	{
+		if (!document || document->staged_collector_id.empty() || !jobs || !features
+			|| count < 2 || (workers != 2 && workers != 4))
+			throw std::invalid_argument("Invalid parallel collector build.");
+		struct job_state
+		{
+			fgcad_document local;
+			std::string id, name;
+			size_t offset{}, count{};
+		};
+		std::vector<job_state> states(count);
+		std::vector<size_t> pending;
+		size_t offset = 0;
+		std::unordered_map<std::string, bool> ids;
+		for (size_t i = 0; i < count; ++i)
+		{
+			auto& state = states[i];
+			state.id = require_text(jobs[i].id, "runner_id");
+			state.name = require_text(jobs[i].name, "runner_name");
+			state.count = jobs[i].feature_count;
+			state.offset = offset;
+			if (!ids.emplace(state.id, true).second || !state.count || state.count > feature_count - offset)
+				throw std::invalid_argument("Invalid member feature range or duplicate ID.");
+			auto& local = state.local;
+			local.batch_worker = true;
+			local.source_geometry_revision = document->source_geometry_revision;
+			local.staged_collector_id = document->staged_collector_id;
+			if (auto m = document->build_metrics.find(state.id); m != document->build_metrics.end())
+				local.build_metrics.emplace(*m);
+			// Cache hits stay on the owner thread. A cold job never receives
+			// shared section topology that a concurrent sewing pass could mutate.
+			if (auto cached = document->runner_build_cache.find(state.id);
+				cached != document->runner_build_cache.end()
+				&& cached->second.geometry_key == runner_section_key(document, features + offset, 0, state.count)
+				&& !cached->second.gas_shape.IsNull())
+			{
+				local.runner_build_cache.emplace(*cached);
+				if (fgcad_document_build_runner(&local, state.id.c_str(), state.name.c_str(),
+					features + offset, state.count) != FGCAD_STATUS_OK)
+					throw std::runtime_error(last_error);
+				offset += state.count;
+				continue;
+			}
+			pending.push_back(i);
+			auto copy_profile = [&](const fgcad_runner_profile& profile)
+			{
+				if (profile.kind != FGCAD_PROFILE_MATE || local.selectors.count(profile.mate_id)) return;
+				const auto& selector = document->selectors.at(profile.mate_id);
+				local.selectors.emplace(selector.id, selector);
+				const auto& part = document->parts.at(selector.part_id);
+				auto& copy = local.parts[part.id];
+				copy.id = part.id;
+				copy.placement = part.placement;
+				for (const auto& topology : part.topology)
+					if (topology.info.id == selector.topology_id)
+					{
+						copy.topology.push_back({topology.info, BRepBuilderAPI_Copy(topology.shape, true, false).Shape()});
+						break;
+					}
+			};
+			for (size_t j = 0; j < state.count; ++j)
+			{
+				copy_profile(features[offset+j].input_profile);
+				copy_profile(features[offset+j].output_profile);
+			}
+			offset += state.count;
+		}
+		if (offset != feature_count) throw std::invalid_argument("Unexpected trailing features.");
+		for (size_t start = 0; start < pending.size(); start += workers)
+		{
+			std::vector<std::future<void>> tasks;
+			for (size_t i = start; i < std::min(pending.size(), start + workers); ++i)
+				tasks.push_back(std::async(std::launch::async, [&, i]()
+				{
+					auto& state = states[pending[i]];
+					if (fgcad_document_build_runner(&state.local, state.id.c_str(), state.name.c_str(),
+						features + state.offset, state.count) != FGCAD_STATUS_OK)
+						throw std::runtime_error(last_error);
+				}));
+			for (auto& task : tasks) task.get();
+		}
+		for (auto& state : states)
+		{
+			const auto& id = state.id;
+			document->staged_runners[id] = std::move(state.local.staged_runners.at(id));
+			document->build_metrics[id] = state.local.build_metrics.at(id);
+		}
 		return FGCAD_STATUS_OK;
 	});
 }
@@ -1338,6 +1401,7 @@ fgcad_status fgcad_document_commit_runner_build(
 			throw std::invalid_argument(
 				"The runner publication commit does not match a completed active transaction.");
 		}
+		document->runner_build_cache[id] = document->runners.at(id);
 		document->staged_runner_id.clear();
 		document->staged_previous_runner = runner_record{};
 		document->staged_previous_runner_exists = false;

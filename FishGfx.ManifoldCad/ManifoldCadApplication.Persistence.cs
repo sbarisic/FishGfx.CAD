@@ -8,7 +8,12 @@ internal sealed partial class ManifoldCadApplication
 	{
 		TryOperation(() =>
 		{
-			EnsureExactSnapshotCurrent();
+			try { EnsureFinishedMetal(); }
+			catch (Exception error)
+			{
+				throw new InvalidOperationException(
+					$"Project not saved. Use File > Save Draft to keep edits. {error.Message}",error);
+			}
 			SaveArchive(path);
 			ui.SetStatus($"Saved {Path.GetFileName(path)} atomically.");
 		});
@@ -30,6 +35,8 @@ internal sealed partial class ManifoldCadApplication
 	{
 		if (project.View.Reference is { } reference && !string.IsNullOrEmpty(reference.SourcePath))
 			reference.RelativePath = Path.GetRelativePath(Path.GetDirectoryName(Path.GetFullPath(path)), reference.SourcePath);
+		foreach(var id in project.View.Turbos.Keys.ToArray())
+			if(!project.CollectorSystems.Any(c=>c.Id==id)) project.View.Turbos.Remove(id);
 		viewport.CaptureView(project.View);
 		nodeCanvas.CaptureView(project.View);
 		string temporary = Path.Combine(Path.GetTempPath(), $"fishgfx-{Guid.NewGuid():N}.xbf");
@@ -42,11 +49,82 @@ internal sealed partial class ManifoldCadApplication
 				File.ReadAllBytes(temporary),
 				draft
 			);
+			RememberProject(path);
 		}
 		finally
 		{
 			File.Delete(temporary);
 		}
+	}
+
+	private void NewProject()
+	{
+		WaitForRegeneration();
+		// Allocate the replacement before discarding the current model. The scan
+		// renderer and its source index are independent of the native document.
+		var fresh = new ManifoldProject();
+		var replacement = CadDocument.CreateAsync().GetAwaiter().GetResult();
+		var old = document;
+		try
+		{
+			SwitchTool(BuildTool.Select);
+			builder.GraphOpen = false;
+			if (ui.ModelOpen) ui.ToggleModel();
+			viewport.CaptureView(fresh.View);
+			if (project.View.Reference is { } reference)
+			{
+				fresh.View.Reference = reference with { };
+				if (currentScan != null) currentScan.State = fresh.View.Reference;
+			}
+		}
+		catch
+		{
+			replacement.Dispose();
+			throw;
+		}
+		document = replacement;
+		old.Dispose();
+		ResetProjectState(fresh);
+		RememberProject(null);
+		nodeCanvas.RestoreView(project.View);
+		RefreshUi();
+		ui.SetStatus("New project. Choose File > Import STEP to load a flange.");
+	}
+
+	private void ResetProjectState(ManifoldProject next)
+	{
+		afterBuild = null;
+		CancelTurboDrag();
+		ui.FinishAngle(true);
+		if(ui.TurboOpen) ui.Inspect(false);
+		turboScan.Dispose();
+		viewport.Turbos=[];
+		viewport.TurboHits=[];
+		ClearFinish();
+		partTopology.Clear();
+		Interlocked.Increment(ref projectEpoch);
+		while (mainThreadActions.TryDequeue(out _)) { }
+		CancelProposal();
+		if (builder.Routing != null) SwitchTool(BuildTool.Select);
+		viewport.ClearScene();
+		evaluations.Clear();
+		lengthRadii.Clear();
+		firstRunner=0;
+		lastRunnerClick=-1;
+		runnerBuildErrors.Clear();
+		hasSelectedTopology = false;
+		selectedTopology = null;
+		selectedPart = null;
+		selectedMate = null;
+		evaluation = null;
+		collectorDraft = null;
+		partDraft = null;
+		curveHistory.Clear();
+		viewport.EndBezierDraft();
+		viewport.Isolated = null;
+		curveDrag = null;
+		curveSession = null;
+		project = next;
 	}
 
 	private void OpenProject(string path)
@@ -69,17 +147,7 @@ internal sealed partial class ManifoldCadApplication
 
 			RemoveScan();
 			ui.ShowReference(false);
-			viewport.ClearScene();
-			evaluations.Clear();
-			ClearCollectorRunnerGeometry();
-			Interlocked.Increment(ref projectEpoch);
-			while (mainThreadActions.TryDequeue(out _))
-			{
-			}
-			runnerBuildErrors.Clear();
-			hasSelectedTopology = false;
-			selectedTopology = null;
-			project = package.Project;
+			ResetProjectState(package.Project);
 			RestoreResolvedMateSelectorsAsync(document, project)
 				.GetAwaiter()
 				.GetResult();
@@ -90,29 +158,7 @@ internal sealed partial class ManifoldCadApplication
 			{
 				UploadPart(part);
 			}
-			foreach (CadRunner runner in project.Runners)
-			{
-				try
-				{
-					CadTessellation stored = document.TessellateRunnerAsync(
-						runner.Id,
-						InteractiveLinearDeflection,
-						InteractiveAngularDeflection
-					)
-						.GetAwaiter().GetResult().Value;
-					viewport.AddOrReplace(
-						null,
-						runner.Id,
-						stored,
-						true,
-						!runner.ExactBuild.IsCurrent
-					);
-				}
-				catch (CadKernelException)
-				{
-					// A runner that never generated successfully has no archived exact shape.
-				}
-			}
+			var hidden = new HashSet<Guid>();
 			foreach (CadCollectorSystem system in project.CollectorSystems)
 			{
 				try
@@ -132,12 +178,35 @@ internal sealed partial class ManifoldCadApplication
 					);
 					foreach (CadCollectorInlet inlet in system.Inlets)
 					{
-						viewport.RemoveRunner(inlet.Binding.RunnerId);
+						hidden.Add(inlet.Binding.RunnerId);
 					}
 				}
 				catch (CadKernelException)
 				{
-					// A collector that never generated successfully has no archived exact shape.
+					system.ExactBuild.MarkStale(system.GenerationRevision);
+				}
+			}
+			foreach (CadRunner runner in project.Runners.Where(r => !hidden.Contains(r.Id)))
+			{
+				try
+				{
+					CadTessellation stored = document.TessellateRunnerAsync(
+						runner.Id,
+						InteractiveLinearDeflection,
+						InteractiveAngularDeflection
+					)
+						.GetAwaiter().GetResult().Value;
+					viewport.AddOrReplace(
+						null,
+						runner.Id,
+						stored,
+						true,
+						!runner.ExactBuild.IsCurrent
+					);
+				}
+				catch (CadKernelException)
+				{
+					runner.ExactBuild.MarkStale(runner.EditRevision);
 				}
 			}
 			RestoreArchivedEvaluations();
@@ -160,9 +229,12 @@ internal sealed partial class ManifoldCadApplication
 			nodeCanvas.RestoreView(project.View);
 			RefreshUi();
 			ui.SetStatus(package.ExactGeometryFresh
+				&& project.Runners.All(r => r.ExactBuild.IsCurrent)
+				&& project.CollectorSystems.All(c => c.ExactBuild.IsCurrent)
 				? $"Opened {Path.GetFileName(path)} with current archived exact geometry."
 				: $"Opened {Path.GetFileName(path)}; archived exact geometry is stale.");
 			RestoreScan(path);
+			RememberProject(path);
 		});
 	}
 
@@ -229,19 +301,39 @@ internal sealed partial class ManifoldCadApplication
 		}
 	}
 
-	private void ExportStep(string path)
+	private void ExportStep(string path) => ExportMetal(path,false);
+
+	private void ExportMetal(string path,bool fit)
 	{
 		TryOperation(() =>
 		{
-			EnsureExactSnapshotCurrent();
+			if(fit && (builder.Active || collectorDraft!=null || partDraft!=null || turboBefore!=null))
+				throw new InvalidOperationException("Apply or discard pending placement before exporting.");
+			bool reviewed = FinishReady;
+			EnsureFinishedMetal();
+			if (project.FlangeFillets && !reviewed)
+			{
+				ui.SetStatus($"{FinishLabel}. Review the fillets and choose {(fit?"Export Fit Study STEP":"Export STEP")} again.");
+				return;
+			}
 			if (!CanExportProject(project, evaluations, runnerBuildErrors))
 			{
 				throw new InvalidOperationException(
 					"Export is disabled until every runner and collector has current exact geometry."
 				);
 			}
-			document.ExportStepAsync(path).GetAwaiter().GetResult();
-			ui.SetStatus($"Exported complete AP242 assembly to {Path.GetFileName(path)}.");
+			if(fit)
+			{
+				var poses=TurboPlacements().Where(p=>project.View.ShowTurbos && p.Settings.Visible)
+					.Select(p=>new TurboFitPlacement(p.Inlet,p.Compressor,p.RodStart,p.RodEnd)).ToArray();
+				document.ExportTurboFitAsync(path,project,finish,poses).GetAwaiter().GetResult();
+				ui.SetStatus($"Fit study exported with {poses.Length} approximate turbo(s). Layout only.");
+				return;
+			}
+			document.ExportManifoldStepAsync(path, project, finish).GetAwaiter().GetResult();
+			ui.SetStatus(project.FlangeFillets
+				? $"Exported one AP242 solid with R{finish.Radius:F1} mm fillets to {Path.GetFileName(path)}."
+				: $"Exported complete AP242 assembly to {Path.GetFileName(path)}.");
 		});
 	}
 

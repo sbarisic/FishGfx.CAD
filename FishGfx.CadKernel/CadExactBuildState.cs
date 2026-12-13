@@ -165,6 +165,33 @@ public sealed class CadExactBuildState
 		}
 	}
 
+	// The single document worker publishes disjoint groups. Lock every member
+	// through native commit so no edit can leave a partly published system.
+	internal static bool TryPublishGroup(
+		(CadExactBuildState State, long Revision, string Hash)[] group, Action commit)
+	{
+		int held = 0;
+		try
+		{
+			for (; held < group.Length; held++) Monitor.Enter(group[held].State.sync);
+			foreach (var (state, revision, hash) in group)
+			{
+				var snapshot = state.value;
+				if (snapshot.Status != CadExactBuildStatus.Building || snapshot.BuildingRevision != revision
+					|| snapshot.RequestedRevision != revision || snapshot.ExpectedDependencyHash != hash)
+					return false;
+			}
+			commit();
+			foreach (var (state, revision, hash) in group)
+				state.TryPublish(revision, hash);
+			return true;
+		}
+		finally
+		{
+			while (held > 0) Monitor.Exit(group[--held].State.sync);
+		}
+	}
+
 	internal void Fail(long revision, string diagnostic)
 	{
 		lock (sync)
@@ -221,7 +248,9 @@ public sealed class CadExactBuildState
 
 public static class CadBuildCompatibility
 {
-	public const uint NativeAbiVersion = 14;
+	public const uint NativeAbiVersion = 16;
+	// ABI 15 diagnostics and ABI 16 derived fillets leave the base geometry contract unchanged.
+	internal const uint GeometryAbiVersion = 14;
 	public const string BuilderVersion = "runner-sew-2.runner-gas-1.collector-sew-6.collector-gas-5.collector-branch-solver-1.transactional-publish-1.gas-package-1.face-provenance-1";
 	public const string OcctVersion = "8.0.0";
 	public const int SewingPolicyVersion = 3;
@@ -378,7 +407,7 @@ public static class CadGeometryDependencyHash
 	{
 		return new StringBuilder()
 			.Append("kind=").Append(kind)
-			.Append(";abi=").Append(CadBuildCompatibility.NativeAbiVersion)
+			.Append(";abi=").Append(CadBuildCompatibility.GeometryAbiVersion)
 			.Append(";builder=").Append(CadBuildCompatibility.BuilderVersion)
 			.Append(";occt=").Append(CadBuildCompatibility.OcctVersion)
 			.Append(";sewing=").Append(CadBuildCompatibility.SewingPolicyVersion);

@@ -254,6 +254,17 @@ fgcad_status fgcad_document_get_mate_frame(
 	});
 }
 
+fgcad_status fgcad_document_unbind_topology_selector(fgcad_document* document, const char* selector_id)
+{
+	return guarded([&]()
+	{
+		if (document == nullptr) throw std::invalid_argument("The document cannot be null.");
+		if (document->selectors.erase(require_text(selector_id, "selector_id")) != 0)
+			++document->source_geometry_revision;
+		return FGCAD_STATUS_OK;
+	});
+}
+
 fgcad_status fgcad_document_bind_topology_selector(
 	fgcad_document* document,
 	const char* selector_id,

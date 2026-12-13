@@ -23,6 +23,10 @@ internal sealed partial class CadViewport
 			? ToCameraPoint(bounds, mouse)
 			: new Vector2(bounds.Width * 0.5f, bounds.Height * 0.5f);
 		PickingRay ray = camera.CreatePickingRay(local);
+		bool curveGizmo=Proposed.Count==0 && Builder.Tool==BuildTool.CurveEdit && Builder.Draft==null;
+		// Keep drawing the gizmo while direct handles have hit-test priority.
+		if(curveGizmo && inside && !continuingInteraction && selectedBezierHandle.HasValue &&
+			PickCurve(local) is ({ Extend:true } or { Handle:not null })) inside=false;
 		if (!inside && !continuingInteraction)
 		{
 			ray = new PickingRay(ray.Origin, -camera.WorldForwardNormal);
@@ -46,7 +50,7 @@ internal sealed partial class CadViewport
 		try
 		{
 			if (EditingScan) ManipulateScan();
-			else if (hasFrameGizmo && Builder.Tool == BuildTool.Move)
+			else if (hasFrameGizmo && (Builder.Tool == BuildTool.Move || Builder.Routing?.Layout != null))
 			{
 				(Im3dPose pose, Im3dInteraction interaction) = im3dContext.ManipulatePose(
 					frameGizmoId,
@@ -55,10 +59,6 @@ internal sealed partial class CadViewport
 				HandleFrameGizmoResult(pose, interaction);
 			}
 
-			// A nearby axis must not steal a click on a handle or the extension marker.
-			bool curveGizmo = Builder.Tool == BuildTool.CurveEdit && Builder.Draft == null &&
-				(continuingInteraction || !inside || !selectedBezierHandle.HasValue ||
-					PickCurve(local) is not ({ Extend: true } or { Handle: not null }));
 			if (!EditingScan && (Builder.Tool == BuildTool.Select || curveGizmo)) SubmitSelectedBezierGizmo();
 		}
 		finally
@@ -131,8 +131,8 @@ internal sealed partial class CadViewport
 		{
 			(Im3dPose pose, Im3dInteraction poseInteraction) = im3dContext.ManipulatePose(
 				id,
-				Im3dPoseOperation.Translate,
-				new Im3dPose(ToVector(currentPoint), Quaternion.Identity));
+				LocalAxes ? Im3dPoseOperation.TranslateLocal : Im3dPoseOperation.Translate,
+				new Im3dPose(ToVector(currentPoint), LocalAxes ? ToIm3dPose(entryFrame).Rotation : Quaternion.Identity));
 			nextPosition = pose.Position;
 			interaction = poseInteraction;
 		}
@@ -148,6 +148,7 @@ internal sealed partial class CadViewport
 				bezierDraft = BezierDraftState.Create(overlay);
 				BezierDraftPreviewChanged?.Invoke(bezierDraft, pointKind);
 			}
+			curveMouseStart = previousMouse;
 			activeIm3dBezierId = id;
 		}
 		if (!interaction.Changed || bezierDraft == null)
@@ -156,7 +157,10 @@ internal sealed partial class CadViewport
 		}
 
 		bool wasDirty = bezierDraft.IsDirty;
-		if (bezierDraft.MoveWorldPoint(pointKind, CadPoint3.FromVector3(nextPosition)))
+		if (!wasDirty && Vector2.DistanceSquared(previousMouse,curveMouseStart)<9) return;
+		// Im3d returns floats. Preserve the exact coordinates of unchanged axes.
+		var delta=CadPoint3.FromVector3(nextPosition-ToVector(currentPoint));
+		if (MoveHandle(pointKind, currentPoint+delta))
 		{
 			if (!wasDirty)
 			{

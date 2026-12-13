@@ -8,7 +8,7 @@ internal sealed partial class CadUi
 {
 	private readonly Panel referencePanel = new()
 	{
-		Variant = PanelVariant.Dark, Size = new(CadLayout.RightWidth, 566),
+		Variant = PanelVariant.Dark, Size = new(CadLayout.RightWidth, 600),
 	};
 	private readonly Dictionary<string, Button> scanButtons = new();
 	private readonly NumericUpDown[] pose = new NumericUpDown[7];
@@ -87,8 +87,9 @@ internal sealed partial class CadUi
 			Text((i < 3 ? "" : "R") + "XYZ"[i%3],x,y+2,29);
 			pose[i+1] = Number(x+30,y,114,-1000000,1000000,1,3,i+1);
 		}
-		Press("Apply",12,478,146); Press("Cancel",162,478,146);
-		Press("Import",12,522,96); Press("Relink",112,522,96); Press("Remove",212,522,96);
+		Press("Flip X",12,478,96); Press("Flip Y",112,478,96); Press("Flip Z",212,478,96);
+		Press("Apply",12,512,146); Press("Cancel",162,512,146);
+		Press("Import",12,556,96); Press("Relink",112,556,96); Press("Remove",212,556,96);
 		ui.AddControl(referencePanel);
 	}
 
@@ -102,7 +103,10 @@ internal sealed partial class CadUi
 		string name = Path.GetFileName(state?.SourcePath) ?? "No reference";
 		scanTitle.Text = name.Length > 34 ? name[..31] + "..." : name;
 		scanInfo.Text = info;
-		scanPrompt.Text = prompt;
+		scanPrompt.Text = !editing && ready && !state.Calibrated ? "Uncalibrated - ignored by routing" : prompt;
+		scanButtons["Match Points"].Text="Align points";
+		scanButtons["Apply"].Text="Apply scan";
+		scanButtons["Remove"].Text="Unlink";
 		foreach (var (key, button) in scanButtons)
 		{
 			button.Disabled = key switch
@@ -114,7 +118,7 @@ internal sealed partial class CadUi
 				"Preview" => !matching && tool != ReferenceTool.Scale,
 				"Undo" => !editing || moving,
 				"Delete pair" => !matching,
-				"Move" or "Rotate" or "Reset" => !manual,
+				"Move" or "Rotate" or "Reset" or "Flip X" or "Flip Y" or "Flip Z" => !manual,
 				"Lock" or "Match Points" or "Measure" or "Set Scale" => !ready || editing,
 				_ => !ready,
 			};
@@ -123,6 +127,9 @@ internal sealed partial class CadUi
 				"Ghost" => state?.Display == ReferenceDisplay.Ghost,
 				"Solid" => state?.Display == ReferenceDisplay.Solid,
 				"X-ray" => state?.Display == ReferenceDisplay.XRay,
+				"Flip X" => state?.FlipX == true,
+				"Flip Y" => state?.FlipY == true,
+				"Flip Z" => state?.FlipZ == true,
 				"Match Points" => matching,
 				"Set Scale" => tool == ReferenceTool.Scale,
 				_ => key == tool.ToString(),

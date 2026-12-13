@@ -30,7 +30,8 @@ typedef enum fgim3d_status {
 
 typedef enum fgim3d_pose_operation {
     FGIM3D_POSE_TRANSLATE = 0,
-    FGIM3D_POSE_ROTATE = 1
+    FGIM3D_POSE_ROTATE = 1,
+    FGIM3D_POSE_TRANSLATE_LOCAL = 2
 } fgim3d_pose_operation;
 
 typedef enum fgim3d_primitive {

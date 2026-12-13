@@ -20,7 +20,6 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 	private readonly bool autoImport;
 	private readonly Stopwatch timer = Stopwatch.StartNew();
 	private readonly Dictionary<Guid, RunnerEvaluationResult> evaluations = new();
-	private readonly Dictionary<(Guid SystemId, Guid RunnerId), RunnerFeature[]> collectorRunnerGeometry = new();
 	private readonly Dictionary<Guid, string> runnerBuildErrors = new();
 	private readonly ConcurrentQueue<Action> mainThreadActions = new();
 	private readonly object regenerationLock = new();
@@ -57,6 +56,8 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 	private Task regenerationWorker;
 	private bool regenerationWorkerRunning;
 	private long projectEpoch;
+	private readonly bool autoRoute;
+	private readonly string routeArchive;
 
 	internal ManifoldCadApplication(string[] args)
 	{
@@ -65,13 +66,22 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		if (referenceArg >= 0) referenceFixture = args[referenceArg + 1];
 		autoDraw = args.Contains("--auto-draw");
 		autoCurves = args.Contains("--auto-curves");
-		autoBuilder = autoDraw || autoCurves || args.Contains("--auto-builder");
+		int routeArg = Array.IndexOf(args,"--auto-route");
+		autoRoute = routeArg >= 0;
+		if (autoRoute && routeArg+1 < args.Length && args[routeArg+1].EndsWith(".fgcad",StringComparison.OrdinalIgnoreCase))
+			routeArchive = Path.GetFullPath(args[routeArg+1]);
+		int turboArg=Array.IndexOf(args,"--auto-turbo");
+		autoTurbo=turboArg>=0;
+		if(autoTurbo && turboArg+1<args.Length && args[turboArg+1].EndsWith(".fgcad",StringComparison.OrdinalIgnoreCase))
+			turboArchive=Path.GetFullPath(args[turboArg+1]);
+		autoBuilder = autoTurbo || autoRoute || autoDraw || autoCurves || args.Contains("--auto-builder");
 		autoImport = args.Contains("--auto-import");
 		autoMode = autoImport || autoBuilder || benchmark || args.Contains("--auto", StringComparer.OrdinalIgnoreCase);
 	}
 
 	internal void Run()
 	{
+		if (!autoMode) ReadRecent();
 		window = new RenderWindow(benchmark ? 1920 : InitialWidth, benchmark ? 1080 : InitialHeight, "FishGfx Parametric Manifold CAD", true);
 		input = new InputManager(window);
 		ui = new CadUi(window);
@@ -125,6 +135,10 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		}
 
 		disposed = true;
+		builder.Routing?.Invalidate();
+		optimization?.Cancel();
+		turboScan.Dispose();
+		optimization?.Dispose();
 		lock (regenerationLock)
 		{
 			pendingRegenerations.Clear();
@@ -168,9 +182,18 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		ui.SaveProjectRequested += SaveProject;
 		ui.SaveDraftRequested += SaveDraft;
 		ui.ExportRequested += ExportStep;
+		ui.FitStudyRequested += path=>ExportMetal(path,true);
 		ui.ExportGasRequested += ExportGasStep;
 		ui.ExportCfdRequested += ExportGasPackage;
-		ui.RebuildExactRequested += RequestExactRebuild;
+		ui.ShowFilletRequested += () => TryOperation(() =>
+		{
+			if (!FinishReady || builder.Active || viewport.Dragging != null) return;
+			if (builder.Tool != BuildTool.Select) SwitchTool(BuildTool.Select);
+			viewport.FrameCurve(finish.Nearest, 22);
+			markFilletUntil = Environment.TickCount64 + 5000;
+		});
+		ui.FilletsRequested += () => TryOperation(() => SetFillets(!project.FlangeFillets, true));
+		ui.RebuildExactRequested += () => TryOperation(RequestExactRebuild);
 		ui.CreateMateRequested += CreateOrRebindMate;
 		ui.FlipMateRequested += FlipMate;
 		ui.MateNameChanged += RenameMate;
@@ -199,6 +222,9 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		ui.MateSelected += SelectMate;
 		ui.RunnerSelected += SelectRunner;
 		ui.CollectorSelected += SelectCollector;
+		ui.TurboSelected += id => TryOperation(()=>OpenTurbo(id));
+		ui.TurboCommand += action => TryOperation(()=>TurboAction(action));
+		ui.TurboNumber += SetTurboNumber;
 		ui.CollectorInletSelected += SelectCollectorInlet;
 		ui.FitRequested += viewport.Fit;
 		ui.OrthographicRequested += viewport.ToggleOrthographic;
@@ -228,7 +254,20 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 			if (node != null && !autoMode && builder.Tool != BuildTool.CurveEdit) ui.Inspect(true);
 			UpdateBezierEditor(node);
 		};
-		viewport.BezierCommitRequested += CommitBezierDraft;
+		viewport.MoveCurve = (draft,kind,point) =>
+		{
+			if (Reviewing) return false;
+			try { return MoveCurve(draft,kind,point); }
+			catch (InvalidOperationException error) { ui.SetStatus(error.Message,true); return false; }
+		};
+		ui.AutoRouteRequested += () => TryOperation(() => BeginRouting(project.ActiveCollectorSystem));
+		ui.CurveCommand += action => TryOperation(() => { if (builder.Routing != null) RouteAction(action); else CurveAction(action); });
+		ui.CurveNumber += (i,v) => { if (builder.Routing != null) RouteNumber(i,v); else SetCurveNumber(i,v); };
+		viewport.BezierCommitRequested += draft => TryOperation(() =>
+		{
+			try { CommitBezierDraft(draft); }
+			catch { RestoreCommittedBezierDraft(); throw; }
+		});
 		viewport.BezierDraftCancelled += RestoreCommittedBezierDraft;
 		viewport.BezierDraftPreviewChanged += ShowBezierDraftInInspector;
 		viewport.CurveControlSelected += SelectCurveControl;
@@ -253,33 +292,47 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		nodeCanvas.StatusChanged += ui.SetStatus;
 	}
 
-	private void Update(float deltaTime, float time)
+	private readonly record struct RightButton(bool Down, bool Pressed, bool Released);
+
+	private void Update(float deltaTime, float time) => Update(deltaTime, time, input.MousePosition,
+		new RightButton(input.IsMouseButtonDown(MouseButton.Right), input.WasMouseButtonPressed(MouseButton.Right),
+			input.WasMouseButtonReleased(MouseButton.Right)));
+
+	private void Update(float deltaTime, float time, Vector2 mouse, RightButton right)
 	{
 		while (mainThreadActions.TryDequeue(out Action action))
 		{
 			TryOperation(action);
 		}
 
+		PumpFinish();
+		ui.UpdateFillets(project.FlangeFillets, FinishLabel, finish);
 		PumpScan();
-		Vector2 mouse = input.MousePosition;
+		if (!input.WasKeyPressed(Key.Escape)) ResumeInteraction();
 		bool modal = ui.Modal;
-		if (!input.IsMouseButtonDown(MouseButton.Left) && !input.IsMouseButtonDown(MouseButton.Right)
+		if (!input.IsMouseButtonDown(MouseButton.Left) && !right.Down
 			&& !input.IsMouseButtonDown(MouseButton.Middle)) hudCapture = false;
 		bool hudMenu = menu != null;
 		bool blocked = HandleHud(mouse);
 		bool planeKey = builder.Active && !ui.Typing && !modal && input.WasKeyPressed(Key.Tab);
 		ui.Update(deltaTime, time, menuCapturedInput: hudMenu || menu != null);
+		ui.UpdateTurboFocus(input.WasKeyPressed(Key.Enter) || input.WasKeyPressed(Key.NumpadEnter));
+		ui.UpdateCurveFocus(input.WasKeyPressed(Key.Enter) || input.WasKeyPressed(Key.NumpadEnter));
 		if (planeKey) ui.ClearFocus();
+		if (!ui.TurboOpen && builder.Tool == BuildTool.CurveEdit && builder.Draft == null && !ui.Modal && menu == null)
+			TryOperation(() => UpdatePrecision(mouse));
 		blocked |= modal || ui.Modal;
 		if (blocked && (input.WasMouseButtonPressed(MouseButton.Left) ||
-			input.WasMouseButtonPressed(MouseButton.Right) || input.WasMouseButtonPressed(MouseButton.Middle)))
+			right.Pressed || input.WasMouseButtonPressed(MouseButton.Middle)))
 			hudCapture = true;
 		blocked |= hudCapture;
 		CadRect viewportBounds = CadLayout.Viewport(window.Width, window.Height, builder.GraphOpen);
 		CadRect graphBounds = CadLayout.Graph(window.Width);
+		viewportBounds = viewport.InputPane(viewportBounds,mouse,!blocked && !viewport.EditingScan);
+		blocked |= HandleCurveContext(viewportBounds, mouse, right, !blocked && viewportBounds.Contains(mouse));
 		bool available = !blocked && viewportBounds.Contains(mouse);
 		viewport.OnScroll(available ? scrollDelta : 0);
-		viewport.Update(viewportBounds, input, mouse, deltaTime, blocked);
+		viewport.Update(viewportBounds, input, mouse, deltaTime, blocked, right.Down);
 		if (viewport.EditingScan)
 		{
 			if (available && input.WasMouseButtonPressed(MouseButton.Left))
@@ -309,7 +362,14 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		};
 
 		using RenderFrame frame = window.Graphics.BeginFrame();
-		RenderTarget viewportTarget = viewport.Render(frame, viewportBounds, nodeCanvas.SelectedNode?.Id);
+		viewport.LiveCurve = ReferenceEquals(viewport.Dragging,curveDrag) && curveDrag!=null ? curveSession : null;
+		viewport.Turbos = project.View.ShowTurbos ? TurboPlacements().Where(p=>p.Settings.Visible).ToArray() : [];
+		UpdateTurboAnalysis();
+		UpdateTurboPanel();
+		viewport.DesiredGap=project.CurveSettings.Clearance;
+		viewport.RadiusTarget = project.CurveSettings.MinimumRadius;
+		var images = viewport.Quad ? viewport.RenderPanels(frame,viewportBounds,nodeCanvas.SelectedNode?.Id) : null;
+		RenderTarget viewportTarget = viewport.Quad ? null : viewport.Render(frame, viewportBounds, nodeCanvas.SelectedNode?.Id);
 
 		using (RenderPass pass = frame.BeginPass(window.Graphics.Backbuffer, new RenderPassDescriptor
 		{
@@ -321,7 +381,8 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 			ClearColor = new Color(15, 18, 22),
 		}))
 		{
-			pass.DrawTexturedRectangle(
+			if (images!=null) viewport.DrawPanels(pass,images,viewportBounds);
+			else pass.DrawTexturedRectangle(
 				viewportBounds.X,
 				viewportBounds.Y,
 				viewportBounds.Width,
@@ -334,8 +395,20 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 				viewportTarget.ColorAttachments[0]
 			);
 			if (builder.GraphOpen) nodeCanvas.Render(pass, ActiveGraph, graphBounds, font, evaluation);
-			if (builder.Tool == BuildTool.CurveEdit) viewport.DrawCurveHandles(pass, viewportBounds);
+			if (builder.Tool == BuildTool.CurveEdit && !viewport.Quad) viewport.DrawCurveHandles(pass, viewportBounds);
 			if (viewport.EditingScan) DrawLandmarks(pass, viewportBounds);
+			if (Environment.TickCount64 < markFilletUntil && FinishReady && builder.Tool == BuildTool.Select)
+			{
+				var projected = viewport.Project(finish.Nearest);
+				if (CadViewport.IsProjectedPointInClip(projected))
+				{
+					Vector2 pos = CadViewport.FromCameraPoint(viewportBounds, new(projected.X,projected.Y));
+					pass.FillRectangle(pos.X-3,pos.Y-3,6,6,Accent);
+					pass.FillRectangle(pos.X+10,pos.Y+8,137,24,Ink);
+					pass.DrawText(font,pos+new Vector2(18,13),$"Flat {finish.Clearance:F3} mm",Accent,14);
+				}
+			}
+			if (!ui.Modal && ui.TurboOpen) DrawTurboRings(pass);
 			if (!ui.Modal) ui.Render(pass, deltaTime, time);
 			DrawHud(pass);
 			if (ui.Modal) ui.Render(pass, deltaTime, time);
@@ -348,13 +421,15 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		}
 		bool captureDue = benchmark ? autoRenderedFrames == 5
 			: autoImport ? autoRenderedFrames == 1
-			: time >= 2.5f;
+			: autoTurbo ? autoRenderedFrames>=12 && (turboStatus!="Indexing scan..." && (currentScan?.State.Visible!=true || viewport.TurboHits is [{Preview:false},..]) || autoRenderedFrames>900) : time >= 2.5f;
 		if (diagnosticImage == null && autoMode && captureDue && !autoFrameCaptured)
 		{
 			window.ReadPixels();
 			autoVisibleSamples = CountVisibleSamples();
 			string name = autoImport ? "builder-import.png"
 				: autoCurves ? "builder-curves.png"
+				: autoTurbo ? (turboArchive==null?"turbo-corsa.png":"turbo-archive.png")
+				: autoRoute ? "builder-routing.png"
 				: autoDraw ? "builder-draw.png"
 				: autoBuilder ? "builder-exact.png"
 				: "manifold-cad-auto.png";
@@ -380,6 +455,7 @@ internal sealed partial class ManifoldCadApplication : IDisposable
 		viewport.SetMates(project);
 		viewport.SetCollectors(project, evaluations);
 		viewport.SyncCurves(project, evaluations);
+		if (builder.Routing != null) return;
 		if (project.ActiveCollectorSystem != null)
 		{
 			CadCollectorInlet activeInlet = project.ActiveCollectorSystem.Inlets.FirstOrDefault(

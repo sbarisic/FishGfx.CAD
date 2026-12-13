@@ -13,23 +13,63 @@ internal sealed partial class CadUi
 	internal bool Modal => ui.ModalControl != null;
 	internal bool Typing => ui.InputActiveControl is Textbox or NumericUpDown;
 	internal bool ModelOpen => modelPanel.Visible;
-	internal bool InspectorOpen => inspectorPanel.Visible;
+	internal bool InspectorOpen => inspectorPanel.Visible || PrecisionOpen || TurboOpen;
 	private bool HasPanels => ModelOpen || InspectorOpen || ReferenceOpen || Modal;
 	internal RunnerDraft PendingPipe { get; private set; }
 	internal void Execute(string command) => commands[command]();
 	internal void ToggleModel() { ui.ClearFocus(); modelPanel.Visible = !ModelOpen; }
-	internal void Inspect(bool show) { ui.ClearFocus(); if (show) referencePanel.Visible = false; inspectorPanel.Visible = show; }
+	internal void Inspect(bool show)
+	{
+		FinishAngle(false);
+		turboPanel.Visible=false;
+		FinishCurveField();
+		ui.ClearFocus();
+		if (show) referencePanel.Visible = false;
+		inspectorPanel.Visible = show && !PrecisionMode;
+		curvePanel.Visible = show && PrecisionMode;
+	}
 	internal void ClearFocus() => ui.ClearFocus();
 	internal bool Covers(Vector2 mouse) => Modal ||
+		(TurboOpen && mouse.X>=window.Width-CadLayout.RightWidth && mouse.Y>=window.Height-CadLayout.ToolbarHeight-turboPanel.Size.Y) ||
 		(ReferenceOpen && mouse.X >= window.Width - CadLayout.RightWidth &&
 			mouse.Y >= window.Height - CadLayout.ToolbarHeight - referencePanel.Size.Y) ||
 		(ModelOpen && mouse.X <= CadLayout.LeftWidth) ||
-		(InspectorOpen && mouse.X >= window.Width - CadLayout.RightWidth &&
+		(PrecisionOpen && mouse.X >= window.Width - CadLayout.RightWidth && mouse.Y >= window.Height - CadLayout.ToolbarHeight - curvePanel.Size.Y) ||
+		(inspectorPanel.Visible && mouse.X >= window.Width - CadLayout.RightWidth &&
 			mouse.Y >= window.Height - CadLayout.ToolbarHeight - inspectorPanel.Size.Y);
+
+	private float inspectorScroll;
+	private Panel scrolled;
+	internal bool ScrollInspector(Vector2 mouse,float wheel)
+	{
+		Panel panel=TurboOpen?turboPanel:ReferenceOpen?referencePanel:PrecisionOpen?curvePanel:inspectorPanel.Visible?inspectorPanel:null;
+		if (panel!=scrolled)
+		{
+			scrolled=panel;
+			inspectorScroll=0;
+		}
+		if (panel==null) return false;
+		float limit=Math.Max(0,panel.Size.Y+CadLayout.ToolbarHeight+40-window.Height);
+		bool scroll=limit>0 && wheel!=0 && mouse.X>=window.Width-CadLayout.RightWidth && !Typing;
+		inspectorScroll=Math.Clamp(inspectorScroll-(scroll?Math.Sign(wheel)*54:0),0,limit);
+		panel.Position=Absolute(window.Width-CadLayout.RightWidth,CadLayout.ToolbarHeight-inspectorScroll);
+		return scroll;
+	}
+
+	private void PlaceFillets(float y)
+	{
+		fillets.Visible = filletRadius.Visible = filletLimit.Visible = true;
+		fillets.Position = new Vector2(16, y);
+		filletRadius.Position = new Vector2(16, y + 42);
+		filletLimit.Position = new Vector2(16, y + 70);
+		inspectorPanel.Size = new(CadLayout.RightWidth, y + 110);
+	}
 
 	private void Placement(bool visible)
 	{
+		fillets.Visible = filletRadius.Visible = filletLimit.Visible = false;
 		if (outletSelector.IsOpen) outletSelector.Close();
+		autoRouteButton.Visible = collectorTurbo.Visible = false;
 		outletSelector.Visible = false;
 		foreach (var control in placementControls) control.Visible = visible;
 		for (int i = 0; i < parameters.Length; i++)
@@ -39,6 +79,7 @@ internal sealed partial class CadUi
 			parameters[i].Position = new Vector2(16, y + 25);
 		}
 		inspectorPanel.Size = new Vector2(CadLayout.RightWidth, visible ? 530 : 235);
+		if (visible && !collectorEditing) PlaceFillets(350);
 	}
 
 	internal void ShowPipe(RunnerDraft draft)

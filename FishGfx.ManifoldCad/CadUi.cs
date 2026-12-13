@@ -18,6 +18,19 @@ internal sealed partial class CadUi : IDisposable
 	private readonly Panel inspectorPanel;
 	private readonly TreeView modelTree;
 	private readonly Label inspectorTitle;
+	private readonly Button fillets = new() { Position = new Vector2(16, 350), Size = new(280, 34) };
+	private readonly Label filletRadius = new("") { Position = new Vector2(16, 392), Size = new(284, 25) };
+	private readonly Button filletLimit = new() { Position = new Vector2(16, 420), Size = new(284, 25) };
+	internal event Action FilletsRequested;
+	internal event Action ShowFilletRequested;
+	internal void UpdateFillets(bool enabled, string summary, FlangeFinish finish)
+	{
+		fillets.Text = enabled ? "Outside flange fillets   [ON]" : "Outside flange fillets   [OFF]";
+		filletRadius.Text = enabled ? summary : "STEP exports separate parts";
+		filletLimit.Disabled = finish == null;
+		filletLimit.Text = finish == null ? "Minimum flat    0.5 mm" :
+			$"Show port {finish.Port}   /   {finish.LimitingFeature}";
+	}
 	private readonly Textbox mateName;
 	private readonly Textbox runnerName;
 	private readonly NumericUpDown[] translation = new NumericUpDown[3];
@@ -49,6 +62,7 @@ internal sealed partial class CadUi : IDisposable
 		commands["Replace"] = () => OpenFile("*.step", FilePickerMode.Open, ReplaceRequested);
 		commands["Open Project"] = () => OpenFile("*.fgcad", FilePickerMode.Open, OpenProjectRequested);
 		commands["Save Project"] = () => OpenFile("*.fgcad", FilePickerMode.Save, SaveProjectRequested);
+		commands["Export Fit Study STEP"] = () => OpenFile("*.step", FilePickerMode.Save, FitStudyRequested, FitStudyName);
 		commands["Export STEP"] = () => OpenFile("*.step", FilePickerMode.Save, ExportRequested);
 		commands["Export Gas"] = () => OpenFile("*.step", FilePickerMode.Save, ExportGasRequested);
 		commands["Export CFD"] = () => OpenFile("*.fggas", FilePickerMode.Save, ExportCfdRequested);
@@ -87,6 +101,9 @@ internal sealed partial class CadUi : IDisposable
 			{
 				switch (identity.Kind)
 				{
+					case TreeIdentityKind.Reference:
+						ShowReference(true);
+						break;
 					case TreeIdentityKind.Part:
 						PartSelected?.Invoke(identity.Id);
 						break;
@@ -95,6 +112,9 @@ internal sealed partial class CadUi : IDisposable
 						break;
 					case TreeIdentityKind.Runner:
 						RunnerSelected?.Invoke(identity.Id);
+						break;
+					case TreeIdentityKind.Turbo:
+						TurboSelected?.Invoke(identity.Id);
 						break;
 					case TreeIdentityKind.Collector:
 						CollectorSelected?.Invoke(identity.Id);
@@ -254,12 +274,25 @@ internal sealed partial class CadUi : IDisposable
 		inspectorPanel.AddChild(inspectorTitle);
 		CreateTransformControls();
 		placementControls = inspectorPanel.GetAllChildren(false).Where(c => c != inspectorTitle).ToArray();
+		fillets.OnButtonPressed += (_, button, _) =>
+		{
+			if (button == global::FishUI.FishMouseButton.Left) FilletsRequested?.Invoke();
+		};
+		filletLimit.OnButtonPressed += (_, button, _) =>
+		{
+			if (button == global::FishUI.FishMouseButton.Left) ShowFilletRequested?.Invoke();
+		};
+		inspectorPanel.AddChild(fillets);
+		inspectorPanel.AddChild(filletRadius);
+		inspectorPanel.AddChild(filletLimit);
 		CreateParameterControls();
 		CreateOutletSelector();
 		ui.AddControl(inspectorPanel);
 
 		CreateReferenceControls();
-		foreach (var panel in new[] { modelPanel, inspectorPanel, referencePanel })
+		CreateCurvePanel();
+		CreateTurboPanel();
+		foreach (var panel in new[] { modelPanel, inspectorPanel, referencePanel, curvePanel, turboPanel })
 		{
 			panel.Visible = false;
 			panel.Color = new global::FishUI.FishColor(37, 46, 57, 248);
@@ -326,6 +359,8 @@ internal sealed partial class CadUi : IDisposable
 	internal event Action<Guid> PartSelected;
 	internal event Action<Guid> MateSelected;
 	internal event Action<Guid> RunnerSelected;
+	internal string FitStudyName { get; set; }
+	internal event Action<string> FitStudyRequested;
 	internal event Action<Guid> CollectorSelected;
 	internal event Action<Guid> CollectorInletSelected;
 
@@ -397,16 +432,21 @@ internal sealed partial class CadUi : IDisposable
 				mateNode.IsSelected = mate.Id == selectedMateId;
 			}
 		}
-		TreeNode runnersRoot = modelTree.AddNode("RUNNERS");
-		runnersRoot.IsExpanded = true;
-		foreach (CadRunner runner in project.Runners)
+		void AddRunner(TreeNode parent,CadRunner runner)
 		{
-			CadMate mate = project.Mates.FirstOrDefault(item => item.Id == runner.StartMateId);
-			string exactState = runner.ExactBuild.Snapshot.Status.ToString().ToUpperInvariant();
-			TreeNode node = runnersRoot.AddChild(
-				$"{runner.Name} [{exactState}] -> {mate?.Name ?? "missing mate"}",
-				new TreeIdentity(TreeIdentityKind.Runner, runner.Id));
-			node.IsSelected = runner.Id == selectedRunnerId;
+			var state=runner.ExactBuild.IsCurrent?"":" *";
+			var intent=runner.LengthIntent;
+			var suffix=intent.Locked ? " [locked]" : intent.Extra>0 ? $" +{intent.Extra:0.#} mm" : "";
+			var node=parent.AddChild($"{runner.Name}{suffix}{state}",new TreeIdentity(TreeIdentityKind.Runner,runner.Id));
+			node.IsSelected=runner.Id==selectedRunnerId;
+		}
+		var bound=project.CollectorSystems.SelectMany(c=>c.Inlets).Select(x=>x.Binding?.RunnerId).ToHashSet();
+		var free=project.Runners.Where(r=>!bound.Contains(r.Id)).ToList();
+		if (free.Count>0)
+		{
+			var root=modelTree.AddNode("FREE RUNNERS");
+			root.IsExpanded=true;
+			foreach (var runner in free) AddRunner(root,runner);
 		}
 		TreeNode collectorsRoot = modelTree.AddNode("COLLECTORS");
 		collectorsRoot.IsExpanded = true;
@@ -417,17 +457,30 @@ internal sealed partial class CadUi : IDisposable
 				new TreeIdentity(TreeIdentityKind.Collector, system.Id)
 			);
 			systemNode.IsExpanded = true;
+			if(system.HasG25) systemNode.AddChild("PSR4849G turbo",new TreeIdentity(TreeIdentityKind.Turbo,system.Id));
 			systemNode.IsSelected = system.Id == project.View.ActiveCollectorSystemId;
 			foreach (CadCollectorInlet inlet in system.Inlets)
 			{
 				CadRunner member = project.Runners.FirstOrDefault(
 					runner => runner.Id == inlet.Binding?.RunnerId);
 				TreeNode inletNode = systemNode.AddChild(
-					$"{inlet.Name} -> {member?.Name ?? "missing runner"}",
+					member==null ? $"{inlet.Name} (unbound)" : inlet.Name,
 					new TreeIdentity(TreeIdentityKind.CollectorInlet, inlet.Id)
 				);
+				if (member!=null)
+				{
+					inletNode.IsExpanded=true;
+					AddRunner(inletNode,member);
+				}
 				inletNode.IsSelected = inlet.Id == project.View.ActiveCollectorInletId;
 			}
+		}
+
+		if (project.View.Reference is {} scan)
+		{
+			var root=modelTree.AddNode("REFERENCE");
+			root.IsExpanded=true;
+			root.AddChild(scan.Calibrated?"Calibrated scan":"Uncalibrated scan",new TreeIdentity(TreeIdentityKind.Reference,Guid.Empty));
 		}
 
 		synchronizing = true;
@@ -677,12 +730,59 @@ internal sealed partial class CadUi : IDisposable
 		);
 	}
 
-	private void OpenFile(string filter, FilePickerMode mode, Action<string> callback)
+	private Panel newProjectDialog;
+	private Action startNewProject;
+
+	internal void ConfirmNewProject(bool keepScan, Action start)
+	{
+		if (Modal) return;
+		var dialog = new Panel
+		{
+			Position = Absolute((window.Width - 462)/2f, (window.Height - 188)/2f),
+			Size = new Vector2(462,188), Variant = PanelVariant.Dark,
+		};
+		void Line(string text, int y) => dialog.AddChild(new Label(text)
+		{
+			Position = new Vector2(20,y), Size = new Vector2(422,24)
+		});
+		Line("START A NEW PROJECT?",16);
+		Line("Clear all parts, runners and collectors?",52);
+		Line(keepScan ? "The reference mesh will stay in place." : "The new workspace will be empty.",76);
+		Line("Unsaved changes will be lost.",100);
+		void Choice(string text, int x, bool confirm)
+		{
+			var button = new Button { Text = text, Position = new Vector2(x,136), Size = new Vector2(132,32) };
+			button.OnButtonPressed += (_,mouse,_) =>
+			{
+				if (mouse == global::FishUI.FishMouseButton.Left) CloseNewProject(confirm);
+			};
+			dialog.AddChild(button);
+		}
+		Choice("Cancel",168,false);
+		Choice("Start New",310,true);
+		newProjectDialog = dialog;
+		startNewProject = start;
+		ui.AddControl(dialog);
+		ui.SetModalControl(dialog);
+	}
+
+	internal void CloseNewProject(bool confirm)
+	{
+		if (newProjectDialog == null) return;
+		var start = startNewProject;
+		ui.RemoveControl(newProjectDialog);
+		newProjectDialog = null;
+		startNewProject = null;
+		if (confirm) start();
+	}
+
+	private void OpenFile(string filter, FilePickerMode mode, Action<string> callback,string suggested=null)
 	{
 		FilePickerDialog dialog = new(mode, graphics.FileSystem, Environment.CurrentDirectory, filter)
 		{
 			Position = Absolute((window.Width - 500) * 0.5f, (window.Height - 400) * 0.5f),
 		};
+		if(suggested!=null) dialog.FileName=suggested;
 		dialog.OnFileConfirmed += (_, path) => callback?.Invoke(path);
 		ui.AddControl(dialog);
 		ui.SetModalControl(dialog);
@@ -690,6 +790,8 @@ internal sealed partial class CadUi : IDisposable
 
 	private void OnResize(object sender, WindowResizeEventArgs args)
 	{
+		if (newProjectDialog != null)
+			newProjectDialog.Position = Absolute((window.Width - 462)/2f, (window.Height - 188)/2f);
 		Resize(args.Width, args.Height);
 	}
 
@@ -699,9 +801,10 @@ internal sealed partial class CadUi : IDisposable
 		modelTree.Size = new Vector2(224, Math.Clamp(height - 400, 110, 480));
 		foreach (var (control, offset) in modelOffsets) control.Position = new Vector2(control.Position.X, offset + modelTree.Size.Y);
 		modelPanel.Size = new Vector2(CadLayout.LeftWidth, height - CadLayout.ToolbarHeight);
+		turboPanel.Position = Absolute(width - CadLayout.RightWidth, CadLayout.ToolbarHeight);
+		curvePanel.Position = Absolute(width - CadLayout.RightWidth, CadLayout.ToolbarHeight);
 		referencePanel.Position = Absolute(width - CadLayout.RightWidth, CadLayout.ToolbarHeight);
 		inspectorPanel.Position = Absolute(width - CadLayout.RightWidth, CadLayout.ToolbarHeight);
-		inspectorPanel.Size = new Vector2(CadLayout.RightWidth, Math.Min(inspectorPanel.Size.Y, height - CadLayout.ToolbarHeight));
 	}
 
 	private static global::FishUI.FishUIPosition Absolute(float x, float y)
@@ -718,14 +821,17 @@ internal enum CadStandardView
 	Back,
 	Left,
 	Right,
+	Isometric,
 }
 
 internal enum TreeIdentityKind
 {
+	Reference,
 	Part,
 	Mate,
 	Runner,
 	Collector,
+	Turbo,
 	CollectorInlet,
 }
 

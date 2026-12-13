@@ -106,7 +106,7 @@ internal sealed partial class ManifoldCadApplication
 			viewport.MarkRunnerStale(current.Id);
 			return;
 		}
-		viewport.AddOrReplace(null, current.Id, completion.Preview, true);
+		viewport.AddOrReplace(null, current.Id, completion.Preview, true, picking: completion.Picking);
 		if (current == ActiveRunner)
 		{
 			UpdateBezierEditor(nodeCanvas.SelectedNode);
@@ -288,15 +288,6 @@ internal sealed partial class ManifoldCadApplication
 			viewport.MarkRunnerStale(current.Id);
 			return;
 		}
-		foreach ((Guid runnerId, CadExactBuildState state) in
-			completion.Request.RunnerExactStates)
-		{
-			state.TryPublish(
-				completion.Request.Runners[runnerId].EditRevision,
-				completion.Request.RunnerDependencyHashes[runnerId]
-			);
-		}
-
 		foreach (CadCollectorInlet inlet in current.Inlets)
 		{
 			Guid runnerId = inlet.Binding.RunnerId;
@@ -308,7 +299,7 @@ internal sealed partial class ManifoldCadApplication
 			viewport.RemoveRunner(runnerId);
 			runnerBuildErrors.Remove(runnerId);
 		}
-		viewport.AddOrReplace(null, current.Id, completion.Preview, true);
+		viewport.AddOrReplace(null, current.Id, completion.Preview, true, picking: completion.Picking);
 		current.IsResolved = true;
 		current.Diagnostic = null;
 		ApplicationLog.Current?.Info(
@@ -364,17 +355,9 @@ internal sealed partial class ManifoldCadApplication
 	{
 		lock (regenerationLock)
 		{
-			return regenerationWorkerRunning
+			return Finishing || regenerationWorkerRunning
 				|| pendingRegenerations.Count > 0
 				|| !mainThreadActions.IsEmpty;
-		}
-	}
-
-	private void ClearCollectorRunnerGeometry()
-	{
-		lock (collectorRunnerGeometry)
-		{
-			collectorRunnerGeometry.Clear();
 		}
 	}
 }

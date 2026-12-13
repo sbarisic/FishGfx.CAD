@@ -16,27 +16,30 @@ internal sealed partial class CadViewport
 	private double minimumArea;
 
 	internal double ShowCompact(CadCollectorSystem system, CadFrame frame,
-		IReadOnlyDictionary<Guid, RunnerEvaluationResult> evaluations)
+		IReadOnlyDictionary<Guid, RunnerEvaluationResult> evaluations, double[] draftBores = null)
 	{
 		// During placement only the pose and final runner curves change.
-		bool rebuild = cachedCompact != system;
-		for (int i = 0; i < system.Inlets.Count && !rebuild; i++)
+		bool rebuild = cachedCompact != system || (draftBores != null) != (cachedMembers?.Length == 0);
+		for (int i = 0; i < system.Inlets.Count && !rebuild && draftBores == null; i++)
 			rebuild = !ReferenceEquals(cachedMembers[i], evaluations[system.Inlets[i].Binding.RunnerId]);
 		if (rebuild)
 		{
-			var members = system.Inlets.Select(i => evaluations[i.Binding.RunnerId]).ToArray();
-			var bores = members.Select(m => Math.Sqrt(m.Chain.ActiveProfile.InnerAreaMillimetresSquared / Math.PI)).ToArray();
+			var members = draftBores != null ? [] : system.Inlets.Select(i => evaluations[i.Binding.RunnerId]).ToArray();
+			var bores = draftBores ?? members.Select(m => Math.Sqrt(m.Chain.ActiveProfile.InnerAreaMillimetresSquared / Math.PI)).ToArray();
 			var vertices = new List<CadMeshVertex>();
 			var indices = new List<uint>();
 			minimumArea = CompactCollectorMesh.Append(system,new(CadPoint3.Zero,new(1,0,0),new(0,1,0)),
 				bores,vertices,indices,new());
-			var prefix = PreviewMesh(members,trim:system);
+			var prefix = draftBores != null ? null : PreviewMesh(members,trim:system);
 			compactMesh?.Dispose();
 			compactPrefixes?.Dispose();
 			compactMesh = Upload(vertices,indices.ToArray(),new Color(40,202,224));
-			compactPrefixes = prefix.Indices.Length == 0 ? null : Upload(prefix.Vertices,prefix.Indices,new Color(142,102,72));
+			compactPrefixes = prefix == null || prefix.Indices.Length == 0 ? null : Upload(prefix.Vertices,prefix.Indices,new Color(142,102,72));
 			replacedRunners.Clear();
 			replacedRunners.Add(system.Id);
+			if (draftBores != null)
+				foreach (var inlet in system.Inlets)
+					if (inlet.Binding != null) replacedRunners.Add(inlet.Binding.RunnerId);
 			foreach (var member in members) replacedRunners.Add(member.RunnerId);
 			cachedCompact = system;
 			cachedMembers = members;
@@ -53,7 +56,7 @@ internal sealed partial class CadViewport
 		{
 			var mesh = graphics.CreateMesh3D(BufferUsage.Static);
 			mesh.SetVertices(source.Select(v => new Vector3(v.X,v.Y,v.Z)).ToArray());
-			mesh.SetColors(source.Select(v => Shade(color,new Vector3(v.NormalX,v.NormalY,v.NormalZ))).ToArray());
+			mesh.SetColors(source.Select(v => Shade(color,new Vector3(v.NormalX,v.NormalY,v.NormalZ),soft:true)).ToArray());
 			mesh.SetElements(elements);
 			return mesh;
 		}

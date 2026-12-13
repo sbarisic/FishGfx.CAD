@@ -433,8 +433,7 @@ public sealed partial class CollectorSystemTransaction
 				return false;
 			}
 			if (system.CompactRadial && (Math.Abs(inlet.LocalFrame.Origin.X + system.MergeLength) > 1e-6
-				|| inlet.LocalFrame.Tangent.X < 1 - 1e-7
-				|| (inlet.LocalFrame.Origin with { X = 0 }).LengthSquared < 1e-12))
+				|| !CompactCollector.ValidEntry(inlet, system.MergeLength - system.OutletTransitionSetback)))
 			{
 				error = "Compact inlets must lie on the same ring and face the outlet.";
 				return false;

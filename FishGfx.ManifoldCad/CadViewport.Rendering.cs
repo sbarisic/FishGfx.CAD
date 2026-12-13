@@ -37,7 +37,9 @@ internal sealed partial class CadViewport
 		if (scan?.State.Display == ReferenceDisplay.Ghost) scan.Composite(pass);
 		if (scan?.State.Display == ReferenceDisplay.Solid) scan.Draw(pass);
 
-		foreach (SceneItem item in items)
+		if (finishMesh != null && Builder.Tool == BuildTool.Select && !Builder.Active && !compactVisible)
+			pass.DrawMesh(finishMesh);
+		else foreach (SceneItem item in items)
 		{
 			if (Builder.Tool == BuildTool.CurveEdit && item.IsRunner) continue;
 			if (compactVisible && item.RunnerId is Guid id && replacedRunners.Contains(id)) continue;
@@ -79,10 +81,12 @@ internal sealed partial class CadViewport
 			DrawMateGlyphs(pass);
 			DrawMateCandidates(pass);
 		}
+		if (Builder.Tool==BuildTool.CurveEdit) DrawPipes(pass);
 		DrawConstruction(pass);
+		DrawTurbos(pass);
 		if (Builder.Tool == BuildTool.Select && (highlightedNodeId.HasValue || Builder.ModelOpen)) DrawBezierEditor(pass);
 		DrawDebugPickingRay(pass);
-		im3dRenderer.Draw(pass, im3dDrawData);
+		if (!Secondary) im3dRenderer.Draw(pass, im3dDrawData);
 
 		return target;
 	}
@@ -101,15 +105,19 @@ internal sealed partial class CadViewport
 			item.Dispose();
 		}
 
+		SetFinish(null);
 		items.Clear();
 		ClearCollectorDraftMeshes();
 		selectedFaceMesh?.Dispose();
 		foreach (var tube in tubes) tube.Dispose();
+		foreach (var tube in pipeCache.Values) tube.Mesh.Dispose();
 		compactMesh?.Dispose();
 		compactPrefixes?.Dispose();
 		guides?.Dispose();
 		candidateSphere.Dispose();
+		foreach(var pair in turboMeshes.Values) pair.Mesh.Dispose();
 		gridMesh.Dispose();
+		foreach (var extra in panels) extra?.Dispose();
 		target?.Dispose();
 		im3dRenderer.Dispose();
 		im3dContext.Dispose();
@@ -124,6 +132,12 @@ internal sealed partial class CadViewport
 			MathF.Sin(pitchRadians),
 			MathF.Cos(yawRadians) * MathF.Cos(pitchRadians)
 		);
+		if (orthographic)
+		{
+			if (Math.Abs(direction.X)<1e-6f) direction.X=0;
+			if (Math.Abs(direction.Y)<1e-6f) direction.Y=0;
+			if (Math.Abs(direction.Z)<1e-6f) direction.Z=0;
+		}
 		camera.Position = focus + direction * distance;
 		camera.CameraUpNormal = MathF.Abs(Vector3.Dot(direction, Vector3.UnitY)) > 0.9999f
 			? Vector3.UnitZ
@@ -381,10 +395,13 @@ internal sealed partial class CadViewport
 		return mesh;
 	}
 
-	private static Color Shade(Color color, Vector3 normal)
+	private static Color Shade(Color color, Vector3 normal, bool soft = false)
 	{
 		Vector3 light = Vector3.Normalize(new Vector3(0.35f, 0.8f, 0.45f));
 		float diffuse = MathF.Abs(Vector3.Dot(normal, light));
+		// Avoid a sharp dark line where the two-sided light crosses grazing
+		// incidence on a smoothly turning collector surface.
+		if (soft) diffuse = MathF.Sqrt(0.055f + 0.945f*diffuse*diffuse);
 		float factor = 0.42f + 0.55f * diffuse + 0.22f * MathF.Pow(diffuse, 18);
 		return new Color((byte)Math.Min(255, color.R * factor), (byte)Math.Min(255, color.G * factor), (byte)Math.Min(255, color.B * factor), color.A);
 	}
@@ -415,7 +432,8 @@ internal sealed partial class CadViewport
 			bool isRunner,
 			bool stale,
 			CadTessellation tessellation,
-			Mesh3D mesh
+			Mesh3D mesh,
+			CadTriangleBvh picking
 		)
 		{
 			PartId = partId;
@@ -425,7 +443,7 @@ internal sealed partial class CadViewport
 			Tessellation = tessellation;
 			Mesh = mesh;
 			EdgeMesh = CreateEdgeMesh(graphics, tessellation);
-			Bvh = new CadTriangleBvh(tessellation);
+			Bvh = picking ?? new CadTriangleBvh(tessellation);
 			HighlightMeshes = CreateHighlights(graphics, tessellation);
 		}
 

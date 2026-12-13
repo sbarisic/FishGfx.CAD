@@ -16,6 +16,11 @@ internal sealed partial class ManifoldCadApplication
 
 	private void SwitchTool(BuildTool tool)
 	{
+		CancelTurboDrag();
+		if(ui.TurboOpen) ui.Inspect(false);
+		afterBuild = null;
+		archDrag=null;
+		archGhost=null;
 		viewport.CancelActiveIm3dManipulation();
 		CancelGizmoDraft();
 		viewport.CancelBezierDraft();
@@ -23,8 +28,20 @@ internal sealed partial class ManifoldCadApplication
 		viewport.DeselectHandle();
 		viewport.CurveHover = null;
 		viewport.ResetTubes();
+		if (builder.Routing != null)
+		{
+			ui.FinishCurveField(true);
+			ui.Inspect(false);
+			ui.RoutingTabs(false);
+		}
 		builder.Reset();
+		viewport.SetQuad(false);
+		viewport.Isolated=null;
+		CancelProposal();
 		builder.Tool = tool;
+		curveSession = null;
+		curveAxes = 7;
+		ui.PrecisionMode = tool == BuildTool.CurveEdit;
 		lastNode = null;
 		ui.ShowPipe(null);
 		if (tool is BuildTool.Runner or BuildTool.Collector or BuildTool.CurveEdit)
@@ -43,7 +60,7 @@ internal sealed partial class ManifoldCadApplication
 		});
 	}
 
-	private void StartPipe(CadViewport.Port port, Vector2 local)
+	private RunnerDraft DraftPort(CadViewport.Port port)
 	{
 		var source = port.Descriptor;
 		var part = project.Parts.Single(p => p.Id == source.Topology.PartId);
@@ -60,7 +77,12 @@ internal sealed partial class ManifoldCadApplication
 			var result = document.GetMateFrameAsync(source.Topology, source.Center).GetAwaiter().GetResult().Value;
 			mate.Rebind(source.Topology, result.Frame, result.RadiusMillimetres);
 		}
-		builder.Draft = new RunnerDraft(mate, part) { Opening = port.Outline };
+		return new RunnerDraft(mate, part) { Opening = port.Outline, MinimumBendRadius = project.CurveSettings.MinimumRadius };
+	}
+
+	private void StartPipe(CadViewport.Port port, Vector2 local)
+	{
+		builder.Draft = DraftPort(port);
 		builder.BeginPlacement(local);
 		builder.Hover = null;
 		ui.ShowPipe(builder.Draft);
@@ -83,6 +105,8 @@ internal sealed partial class ManifoldCadApplication
 		}
 		else if (existing.LocalFrame != mate.LocalFrame) existing.Flip();
 		var runner = project.AddRunner(mate.Id, id: pending.Id, graph: pending.Graph);
+		foreach (var node in runner.Graph.Nodes.Where(n=>n.DefinitionId==RunnerNodes.CubicBezier))
+			runner.CurveRules[node.Id]=new(CurveTangentMode.Automatic);
 		project.SetActiveCollector(null);
 		selectedPart = draft.Part;
 		selectedMate = existing ?? mate;
@@ -118,6 +142,7 @@ internal sealed partial class ManifoldCadApplication
 			throw new InvalidOperationException(error);
 		builder.Transaction = transaction;
 		builder.Collector = system.DeepClone();
+		builder.CollectorTurbo=system.HasG25 ? TurboPlacement.Default(system.OutletFrame) : null;
 		initialOutlet = system.OutletFrame;
 		placementMouse = local;
 		builder.BeginPlacement(local);
@@ -136,6 +161,7 @@ internal sealed partial class ManifoldCadApplication
 		if (!tx.Commit(out error))
 			throw new InvalidOperationException(error);
 		var committed = project.CollectorSystems.Single(s => s.Id == system.Id);
+		if(builder.CollectorTurbo!=null) project.View.Turbos[system.Id]=builder.CollectorTurbo;
 		SwitchTool(BuildTool.Move);
 		SelectCollector(committed.Id);
 		RegenerateCollectorSystem(committed);
@@ -148,9 +174,14 @@ internal sealed partial class ManifoldCadApplication
 		builder.ModelOpen = ui.ModelOpen;
 		var local = CadViewport.ToCameraPoint(bounds, mouse);
 		bool click = available && input.WasMouseButtonPressed(MouseButton.Left);
-		bool keys = !ui.Typing && !ui.Modal && menu == null && !input.WasKeyPressed(Key.Escape);
+		bool keys = !ui.TurboOpen && !ui.Typing && !ui.Modal && menu == null && !input.WasKeyPressed(Key.Escape);
 		bool enter = keys && input.WasKeyPressed(Key.Enter);
 		bool navigating = input.IsMouseButtonDown(MouseButton.Right) || input.IsMouseButtonDown(MouseButton.Middle);
+		if (builder.Routing != null)
+		{
+			UpdateRouting(bounds, mouse, available && !navigating, click && !navigating, keys, enter);
+			return;
+		}
 		if (builder.Tool == BuildTool.CurveEdit)
 		{
 			UpdateCurveEdit(local, mouse, available && !navigating, click && !navigating, keys, bounds.Height);
@@ -284,6 +315,10 @@ internal sealed partial class ManifoldCadApplication
 		int index = features.ToList().FindIndex(f => f.NodeId == node.Id);
 		if (index < 0) return;
 		var feature = features[index];
+		var rule=runner.Rule(node.Id);
+		if (rule.LockedLength>0 || !insert && (rule.LockedAxes!=0 || rule.TangentLocked) ||
+			!insert && index+1<features.Count && runner.Rule(features[index+1].NodeId).LockedLength>0)
+			throw new InvalidOperationException("Unlock the affected waypoint or section before changing its topology.");
 		var copy = runner.DeepClone();
 		var graph = copy.Graph;
 		var left = graph.Nodes.Single(n => n.Id == node.Id);
@@ -292,7 +327,7 @@ internal sealed partial class ManifoldCadApplication
 		{
 			var span = CubicSpan.From(feature);
 			var hit = position ?? viewport.Selection.HitPoint;
-			double t = Enumerable.Range(1, 99).MinBy(i => (span.At(i / 100d) - hit).LengthSquared) / 100d;
+			double t = span.NearestParameter(hit);
 			var split = span.Split(t);
 			right = left;
 			left = RunnerGraphBuilder.InsertBefore(graph, right);
@@ -323,16 +358,52 @@ internal sealed partial class ManifoldCadApplication
 			}
 		}
 		var result = project.EvaluateRunnerAsync(document, copy).GetAwaiter().GetResult();
+		// A split or bridge can change the transported normal. Re-encode the
+		// remaining spans in the new basis to keep their world positions fixed.
+		if (result.Success && right.DefinitionId==RunnerNodes.CubicBezier)
+		{
+			var retained=result.Chain.Features.First(f=>f.NodeId==right.Id);
+			var frame=retained.ExitFrame;
+			int first=index+(insert ? 1 : 2);
+			for(int i=first;i<features.Count;i++)
+			{
+				var f=features[i];
+				if(f.Kind!=RunnerFeatureKind.CubicBezier)
+				{
+					var updated=project.EvaluateRunnerAsync(document,copy).GetAwaiter().GetResult();
+					RunnerGraphBuilder.RequireValid(updated);
+					frame=updated.Chain.Features.First(item=>item.NodeId==f.NodeId).ExitFrame;
+					continue;
+				}
+				var span=CubicSpan.From(f);
+				if((frame.Origin-span.A).Length>0.0001)
+					throw new InvalidOperationException("The edit would move a downstream waypoint.");
+				RunnerGraphBuilder.SetSpan(graph.Nodes.Single(n=>n.Id==f.NodeId),frame,span);
+				if(NativeMethods.EvaluateCubic(new(frame),new(span.B),new(span.C),new(span.D),
+					f.InputProfile.ApproximateOuterRadiusMillimetres,out var native)!=NativeStatus.Ok)
+					throw new InvalidOperationException("Could not verify the downstream section.");
+				frame=native.Exit.ToManaged();
+			}
+			if(first<features.Count)
+			{
+				result=project.EvaluateRunnerAsync(document,copy).GetAwaiter().GetResult();
+				RunnerGraphBuilder.RequireValid(result);
+			}
+		}
 		// Trimming one bad section can leave another editable error farther upstream.
 		if (insert || result.EditFeatures is not { Count: > 0 } || project.GetEndpointConstraint(runner) != null)
 			RunnerGraphBuilder.RequireValid(result);
+		var before = BeginChange(runner);
 		runner.Graph = graph;
-		CommitRunnerOrSystemEdit(runner);
+		if (insert) runner.CurveRules[left.Id] = new(CurveTangentMode.Automatic);
+		else runner.CurveRules.Remove(left.Id);
+		CommitCurve(runner);
 		lastNode = null;
 		viewport.CurveHover = null;
 		viewport.DeselectHandle();
 		if (insert) nodeCanvas.SelectBySource(left.Id, graph);
 		else nodeCanvas.ClearSelection();
+		EndChange(before);
 		RegenerateRunner(runner);
 	}
 }

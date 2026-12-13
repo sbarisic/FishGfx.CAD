@@ -4,6 +4,14 @@ using System.Runtime.InteropServices;
 
 namespace FishGfx.Cad;
 
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct NativeFlangeFinish(double Radius, double Clearance, double AddedVolume,
+	int Port, int Feature, ulong Generation, NativePoint3 Nearest);
+
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct NativeTurboPlacement(NativeFrame Inlet, NativeFrame Compressor,
+	NativePoint3 Start, NativePoint3 End);
+
 internal enum NativeStatus
 {
 	Ok,
@@ -156,7 +164,10 @@ internal readonly record struct NativeBuildMetrics(
 	uint ShellCount,
 	uint FaceCount,
 	uint EdgeCount,
-	uint VertexCount
+	uint VertexCount,
+	uint FallbackCount,
+	ulong RunnerGasUs, ulong OverlapUs, ulong GasFusionUs, ulong GasValidationUs,
+	ulong MetalFusionUs, ulong ProvenanceUs, ulong ClearanceUs
 )
 {
 	internal CadBuildMetrics ToManaged()
@@ -177,7 +188,13 @@ internal readonly record struct NativeBuildMetrics(
 				Duration(MergeMicroseconds),
 				Duration(ValidationMicroseconds),
 				Duration(TessellationMicroseconds)
-			),
+			)
+			{
+				RunnerGas = Duration(RunnerGasUs), Overlap = Duration(OverlapUs),
+				GasFusion = Duration(GasFusionUs), GasValidation = Duration(GasValidationUs),
+				MetalFusion = Duration(MetalFusionUs), Provenance = Duration(ProvenanceUs),
+				OutletClearance = Duration(ClearanceUs),
+			},
 			new CadBuildOperationMetrics(
 				SweepCount,
 				LoftCount,
@@ -201,7 +218,7 @@ internal readonly record struct NativeBuildMetrics(
 				EdgeCount,
 				VertexCount
 			)
-		);
+		) { FallbackCount = FallbackCount };
 	}
 }
 
@@ -444,6 +461,7 @@ internal unsafe struct NativeCollectorSystemSpec
 	internal double CompactLobeRadius;
 	internal double FlangeBore, FlangeNeck, FlangeDiameter, FlangePilot;
 	internal double FlangeProjection, FlangeBack, FlangeApex, FlangeShoulder;
+	internal uint AssemblyMode;
 
 	internal static NativeCollectorSystemSpec FromManaged(CadCollectorSystem system)
 	{
@@ -546,14 +564,47 @@ internal sealed class CfdGeometrySafeHandle : SafeHandle
 	}
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct GeometryMeasurement(double MetalVolume, double MetalArea,
+	double GasVolume, double GasArea, NativePoint3 Minimum, NativePoint3 Maximum);
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeMemberJob
+{
+	internal nint Id, Name;
+	internal nuint FeatureCount;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct NativeCurveResult(NativeFrame Exit, double Length, double MinimumRadius);
+
 internal static partial class NativeMethods
 {
+	[LibraryImport(Library, EntryPoint = "fgcad_evaluate_cubic_bezier")]
+	internal static partial NativeStatus EvaluateCubic(in NativeFrame entry, in NativePoint3 b,
+		in NativePoint3 c, in NativePoint3 end, double radius, out NativeCurveResult result);
+
 	internal const string Library = "FishGfx.CadKernel.Native";
 
 	static NativeMethods()
 	{
 		NativeLibrary.SetDllImportResolver(typeof(NativeMethods).Assembly, ResolveLibrary);
 	}
+
+	[LibraryImport(Library, EntryPoint = "fgcad_document_common_volume", StringMarshalling = StringMarshalling.Utf8)]
+	internal static partial NativeStatus DocumentCommonVolume(CadDocumentSafeHandle document,
+		string first, string second, out double volume);
+
+	[LibraryImport(Library, EntryPoint = "fgcad_document_measure_geometry", StringMarshalling = StringMarshalling.Utf8)]
+	internal static partial NativeStatus DocumentMeasureGeometry(CadDocumentSafeHandle document,
+		string ownerId, out GeometryMeasurement result);
+
+	[LibraryImport(Library, EntryPoint = "fgcad_document_gas_manifest")]
+	internal static partial NativeStatus DocumentGasManifest(CadDocumentSafeHandle document, out nint json);
+
+	[LibraryImport(Library, EntryPoint = "fgcad_document_build_members")]
+	internal static unsafe partial NativeStatus DocumentBuildMembers(CadDocumentSafeHandle document,
+		NativeMemberJob* jobs, nuint count, NativeRunnerFeature* features, nuint featureCount, uint workers);
 
 	[LibraryImport(Library, EntryPoint = "fgcad_api_version")]
 	internal static partial uint ApiVersion();
@@ -625,6 +676,9 @@ internal static partial class NativeMethods
 		out NativeFrame frame,
 		out double radius
 	);
+
+	[LibraryImport(Library, EntryPoint = "fgcad_document_unbind_topology_selector", StringMarshalling = StringMarshalling.Utf8)]
+	internal static partial NativeStatus DocumentUnbindTopologySelector(CadDocumentSafeHandle document, string selectorId);
 
 	[LibraryImport(Library, EntryPoint = "fgcad_document_bind_topology_selector", StringMarshalling = StringMarshalling.Utf8)]
 	internal static partial NativeStatus DocumentBindTopologySelector(
@@ -744,6 +798,17 @@ internal static partial class NativeMethods
 		out NativeBuildMetrics metrics
 	);
 
+	[LibraryImport(Library, EntryPoint = "fgcad_document_finish_flange")]
+	internal static partial NativeStatus DocumentFinishFlange(CadDocumentSafeHandle document,
+		[In] NativePoint3[] centers, int count, out NativeFlangeFinish result, out nint tessellation);
+
+	[LibraryImport(Library, EntryPoint = "fgcad_document_export_turbo_fit", StringMarshalling = StringMarshalling.Utf8)]
+	internal static partial NativeStatus DocumentExportTurboFit(CadDocumentSafeHandle document, ulong generation,
+		[In] NativeTurboPlacement[] poses, int count, string assets, string path);
+
+	[LibraryImport(Library, EntryPoint = "fgcad_document_export_finished_step", StringMarshalling = StringMarshalling.Utf8)]
+	internal static partial NativeStatus DocumentExportFinishedStep(CadDocumentSafeHandle document, ulong generation, string path);
+
 	[LibraryImport(Library, EntryPoint = "fgcad_document_tessellate_part", StringMarshalling = StringMarshalling.Utf8)]
 	internal static partial NativeStatus DocumentTessellatePart(
 		CadDocumentSafeHandle document,
@@ -822,17 +887,6 @@ internal static partial class NativeMethods
 
 	[LibraryImport(Library, EntryPoint = "fgcad_document_export_gas_step_ap242", StringMarshalling = StringMarshalling.Utf8)]
 	internal static partial NativeStatus DocumentExportGasStep(CadDocumentSafeHandle document, string path);
-
-	[LibraryImport(Library, EntryPoint = "fgcad_document_get_gas_manifest_json_size")]
-	internal static partial NativeStatus DocumentGetGasManifestJsonSize(
-		CadDocumentSafeHandle document,
-		out nuint byteCount);
-
-	[LibraryImport(Library, EntryPoint = "fgcad_document_copy_gas_manifest_json")]
-	internal static unsafe partial NativeStatus DocumentCopyGasManifestJson(
-		CadDocumentSafeHandle document,
-		byte* utf8Json,
-		nuint byteCapacity);
 
 	[LibraryImport(Library, EntryPoint = "fgcad_cfd_geometry_import_step", StringMarshalling = StringMarshalling.Utf8)]
 	internal static partial NativeStatus CfdGeometryImportStep(string path, out nint geometry);

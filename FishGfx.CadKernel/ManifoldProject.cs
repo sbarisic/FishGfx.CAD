@@ -11,6 +11,10 @@ public sealed record ReferenceMeshState
 	public CadPoint3 Position { get; set; }
 	public CadQuaternion Rotation { get; set; } = new(0, 0, 0, 1);
 	public double Scale { get; set; } = 1;
+	// World-axis reflections about Position, after the scan rotation.
+	public bool FlipX { get; set; }
+	public bool FlipY { get; set; }
+	public bool FlipZ { get; set; }
 	public bool Calibrated { get; set; }
 	public bool Visible { get; set; } = true;
 	public bool Locked { get; set; } = true;
@@ -19,8 +23,22 @@ public sealed record ReferenceMeshState
 	public float Opacity { get; set; } = 0.4f;
 }
 
+public sealed record TurboOverlayState
+{
+	public double BaseDegrees { get; init; }
+	public double InletDegrees { get; init; } = 40;
+	public double CompressorDegrees { get; init; }
+	public bool Visible { get; init; } = true;
+	public int Parts { get; init; } = 15;
+	public int Opacity { get; init; } = 80;
+	public bool Highlight { get; init; } = true;
+}
+
 public sealed class ManifoldViewState
 {
+	public Dictionary<Guid, TurboOverlayState> Turbos { get; set; } = new();
+	public bool ShowTurbos { get; set; } = true;
+
 	public ReferenceMeshState Reference { get; set; }
 
 	public CadPoint3 CameraTarget { get; set; }
@@ -57,6 +75,9 @@ public sealed class CadRunner
 	public Guid StartMateId { get; set; }
 
 	public RunnerGraph Graph { get; set; } = new();
+	public RunnerLengthIntent LengthIntent { get; set; } = new();
+	public Dictionary<Guid, CurveRule> CurveRules { get; internal set; } = new();
+	internal CurveRule Rule(Guid id) => CurveRules.GetValueOrDefault(id) ?? new();
 
 	public CadExactBuildState ExactBuild { get; } = new();
 
@@ -82,6 +103,8 @@ public sealed class CadRunner
 			Name = Name,
 			StartMateId = StartMateId,
 			Graph = Graph.DeepClone(),
+			CurveRules = new(CurveRules),
+			LengthIntent = LengthIntent,
 		};
 		Interlocked.Exchange(ref clone.editRevision, EditRevision);
 		clone.ExactBuild.Restore(ExactBuild.Snapshot);
@@ -91,6 +114,9 @@ public sealed class CadRunner
 
 public sealed class ManifoldProject
 {
+	public bool FlangeFillets { get; set; }
+	public double? LastFilletRadius { get; set; }
+	public CurveSettings CurveSettings { get; set; } = new();
 	private readonly List<CadPart> parts = new();
 	private readonly List<CadMate> mates = new();
 	private readonly List<CadRunner> runners = new();
@@ -577,6 +603,21 @@ public sealed class ManifoldProject
 			throw new InvalidDataException(validationError);
 		}
 		collectorSystems.Add(system);
+	}
+
+	// The routing transaction validates a detached project first. Exchange only
+	// the affected collections, leaving unrelated owners and their caches live.
+	internal void PublishRoute(ManifoldProject staged)
+	{
+		mates.Clear();
+		mates.AddRange(staged.Mates);
+		runners.Clear();
+		runners.AddRange(staged.Runners);
+		collectorSystems.Clear();
+		collectorSystems.AddRange(staged.CollectorSystems);
+		View.ActiveRunnerId = staged.View.ActiveRunnerId;
+		View.ActiveCollectorSystemId = staged.View.ActiveCollectorSystemId;
+		View.ActiveCollectorInletId = staged.View.ActiveCollectorInletId;
 	}
 
 	internal void CommitCollectorTransaction(

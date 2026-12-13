@@ -69,6 +69,7 @@ static std::string gas_opening_json(
 	gp_XYZ weighted_center(0.0, 0.0, 0.0);
 	bool planar = true;
 	std::vector<gas_edge_occurrence> occurrences;
+	NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> edge_indices;
 	for (const TopoDS_Face& face : faces)
 	{
 		GProp_GProps properties;
@@ -80,17 +81,9 @@ static std::string gas_opening_json(
 		for (TopExp_Explorer explorer(face, TopAbs_EDGE); explorer.More(); explorer.Next())
 		{
 			TopoDS_Edge edge = TopoDS::Edge(explorer.Current());
-			auto existing = std::find_if(
-				occurrences.begin(), occurrences.end(),
-				[&](const gas_edge_occurrence& item) { return item.edge.IsSame(edge); });
-			if (existing == occurrences.end())
-			{
-				occurrences.push_back({ edge, 1 });
-			}
-			else
-			{
-				++existing->count;
-			}
+			auto index = static_cast<size_t>(edge_indices.Add(edge) - 1);
+			if (index == occurrences.size()) occurrences.push_back({edge, 0});
+			++occurrences[index].count;
 		}
 	}
 	if (!(area > Precision::Confusion()))
@@ -692,6 +685,20 @@ fgcad_status fgcad_document_export_gas_step_ap242(
 			return FGCAD_STATUS_IO_FAILED;
 		}
 
+		return FGCAD_STATUS_OK;
+	});
+}
+
+fgcad_status fgcad_document_gas_manifest(fgcad_document* document, const char** json)
+{
+	return guarded([&]()
+	{
+		if (!document || !json || !document->staged_runner_id.empty()
+			|| !document->staged_collector_id.empty())
+			throw std::invalid_argument("A committed document and manifest destination are required.");
+		thread_local std::string manifest;
+		manifest = build_gas_manifest_json(*document);
+		*json = manifest.c_str();
 		return FGCAD_STATUS_OK;
 	});
 }

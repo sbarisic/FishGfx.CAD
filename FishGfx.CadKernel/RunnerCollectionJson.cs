@@ -5,6 +5,9 @@ namespace FishGfx.Cad;
 
 public sealed class RunnerCollectionLoadResult
 {
+	public bool FlangeFillets { get; internal set; }
+	public double? LastFilletRadius { get; internal set; }
+	public CurveSettings Settings { get; internal set; } = new();
 	public IReadOnlyList<CadRunner> Runners { get; internal set; } = Array.Empty<CadRunner>();
 	public IReadOnlyList<CadCollectorSystem> CollectorSystems { get; internal set; } =
 		Array.Empty<CadCollectorSystem>();
@@ -15,7 +18,7 @@ public sealed class RunnerCollectionLoadResult
 public static class RunnerCollectionJson
 {
 	public const string Schema = "fishgfx.runner-collection";
-	public const int CurrentVersion = 6;
+	public const int CurrentVersion = 9;
 
 	private static readonly JsonSerializerOptions Options = new()
 	{
@@ -31,12 +34,13 @@ public static class RunnerCollectionJson
 	public static string Serialize(ManifoldProject project)
 	{
 		ArgumentNullException.ThrowIfNull(project);
-		return SerializeCore(project.Runners, project.CollectorSystems);
+		return SerializeCore(project.Runners, project.CollectorSystems, project.CurveSettings, project.FlangeFillets, project.LastFilletRadius);
 	}
 
 	private static string SerializeCore(
 		IEnumerable<CadRunner> runners,
-		IEnumerable<CadCollectorSystem> collectorSystems
+		IEnumerable<CadCollectorSystem> collectorSystems, CurveSettings settings = null,
+		bool fillets = false, double? lastRadius = null
 	)
 	{
 		JsonArray values = new();
@@ -52,6 +56,8 @@ public static class RunnerCollectionJson
 					runner.ExactBuild.Snapshot,
 					Options
 				),
+				["lengthIntent"] = JsonSerializer.SerializeToNode(runner.LengthIntent, Options),
+				["curveRules"] = JsonSerializer.SerializeToNode(runner.CurveRules, Options),
 				["graph"] = JsonNode.Parse(RunnerGraphJson.Serialize(runner.Graph)),
 			});
 		}
@@ -61,6 +67,9 @@ public static class RunnerCollectionJson
 			["schema"] = Schema,
 			["version"] = CurrentVersion,
 			["runners"] = values,
+			["flangeFillets"] = fillets,
+			["lastFilletRadius"] = fillets ? lastRadius : null,
+			["curveSettings"] = JsonSerializer.SerializeToNode(settings ?? new CurveSettings(), Options),
 			["collectorSystems"] = JsonSerializer.SerializeToNode(
 				collectorSystems.Select(ToDto).ToArray(),
 				Options
@@ -106,6 +115,26 @@ public static class RunnerCollectionJson
 				return Failure("The runner collection schema or version is unsupported.");
 			}
 
+			bool fillets = false;
+			double? lastRadius = null;
+			if (versionNumber >= 9 && root.TryGetProperty("flangeFillets", out var flag))
+			{
+				if (flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Failure("Invalid flange fillet option.");
+				fillets = flag.GetBoolean();
+				if (fillets && root.TryGetProperty("lastFilletRadius", out var value) && value.ValueKind != JsonValueKind.Null)
+				{
+					if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out double radius) ||
+						!double.IsFinite(radius) || radius < 0.5) return Failure("Invalid flange fillet radius.");
+					lastRadius = radius;
+				}
+			}
+			var settings = new CurveSettings();
+			if (versionNumber >= 7 && root.TryGetProperty("curveSettings", out var saved))
+			{
+				try { settings = saved.Deserialize<CurveSettings>(Options); }
+				catch (JsonException) { return Failure("Invalid curve settings."); }
+				if (settings?.Valid != true) return Failure("Invalid curve dimensions.");
+			}
 			List<CadRunner> result = new();
 			List<string> errors = new();
 			if (!root.TryGetProperty("runners", out JsonElement items) || items.ValueKind != JsonValueKind.Array)
@@ -145,6 +174,20 @@ public static class RunnerCollectionJson
 					StartMateId = mateId,
 					Graph = graph.Graph,
 				};
+				if (versionNumber >= 8 && item.TryGetProperty("lengthIntent", out var intent))
+				{
+					try { runner.LengthIntent = intent.Deserialize<RunnerLengthIntent>(Options); }
+					catch (JsonException) { return Failure("Invalid runner length preference."); }
+					if (runner.LengthIntent?.Valid != true) return Failure("Invalid runner length preference.");
+				}
+				if (versionNumber >= 7 && item.TryGetProperty("curveRules", out var rules))
+				{
+					try { runner.CurveRules = rules.Deserialize<Dictionary<Guid, CurveRule>>(Options) ?? new(); }
+					catch (JsonException) { return Failure("Invalid curve rules."); }
+					if (runner.CurveRules.Values.Any(r => r == null || !Enum.IsDefined(r.Mode)
+						|| r.LockedAxes is < 0 or > 7 || !double.IsFinite(r.LockedLength) || r.LockedLength < 0))
+						return Failure("Invalid curve constraint.");
+				}
 				if (versionNumber >= 4)
 				{
 					long editRevision = item.TryGetProperty(
@@ -249,6 +292,9 @@ public static class RunnerCollectionJson
 			}
 			return new RunnerCollectionLoadResult
 			{
+				FlangeFillets = fillets,
+				LastFilletRadius = lastRadius,
+				Settings = settings,
 				Runners = result.AsReadOnly(),
 				CollectorSystems = collectors.AsReadOnly(),
 				Errors = errors.AsReadOnly(),

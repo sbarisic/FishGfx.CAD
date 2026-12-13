@@ -176,6 +176,32 @@ internal sealed class CadNodeCanvas
 		}
 	}
 
+	// Layout changes are view edits. They do not invalidate generated solids.
+	internal void Arrange(RunnerGraph graph,CadRect bounds)
+	{
+		if (graph==null || graph.Nodes.Count==0) return;
+		var remaining=graph.Nodes.Select(n=>n.Id).ToHashSet();
+		int column=0,rows=1;
+		while (remaining.Count>0)
+		{
+			var level=graph.Nodes.Where(n=>remaining.Contains(n.Id) && !graph.Connections.Any(c=>
+				c.InputNodeId==n.Id && remaining.Contains(c.OutputNodeId))).ToList();
+			// Give incomplete or cyclic graphs a stable layout too.
+			if (level.Count==0) level.Add(graph.Nodes.First(n=>remaining.Contains(n.Id)));
+			for(int i=0;i<level.Count;i++)
+			{
+				level[i].X=column*(NodeWidth+45);
+				level[i].Y=i*(NodeHeight+42);
+				remaining.Remove(level[i].Id);
+			}
+			rows=Math.Max(rows,level.Count);
+			column++;
+		}
+		pan=new(22,20);
+		zoom=Math.Clamp(Math.Min((bounds.Width-44)/(column*(NodeWidth+45)),
+			(bounds.Height-40)/(rows*(NodeHeight+42))),0.35f,1);
+	}
+
 	internal void OpenPalette(RunnerGraph graph, CadRect bounds)
 	{
 		Vector2 screen = bounds.Minimum + new Vector2(bounds.Width * 0.5f, bounds.Height * 0.35f);

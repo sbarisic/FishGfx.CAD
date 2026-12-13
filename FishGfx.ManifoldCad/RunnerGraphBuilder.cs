@@ -31,9 +31,14 @@ internal static class RunnerGraphBuilder
 	// The kernel transports the profile normal through each spatial bend. Use its
 	// exit frame for the next local-coordinate node, including after subdivision.
 	internal static async Task<(CadRunner Runner, RunnerEvaluationResult Evaluation)> BuildDraftAsync(
-		CadDocument document, RunnerDraft draft)
+		CadDocument document, RunnerDraft draft, IReadOnlyList<CubicSpan> routed = null)
 	{
-		draft.Smooth(false);
+		if (routed == null) draft.Smooth(false);
+		else
+		{
+			draft.Spans.Clear();
+			draft.Spans.AddRange(routed);
+		}
 		if (draft.Spans.Count == 0) throw new InvalidOperationException("Place a point before finishing.");
 		var graph = new RunnerGraph();
 		var runner = new CadRunner { StartMateId = draft.Mate.Id, Graph = graph };
@@ -61,6 +66,7 @@ internal static class RunnerGraphBuilder
 		RunnerEvaluationResult result = null;
 		foreach (var span in draft.Spans)
 		{
+			CheckProjectRadius(draft,span,frame);
 			var node = graph.AddNode(RunnerNodes.CubicBezier, tail.X + 280, 220);
 			SetSpan(node, frame, span);
 			Link(graph, tail, node);
@@ -91,6 +97,7 @@ internal static class RunnerGraphBuilder
 		var frame = draft.Frame;
 		foreach (var span in draft.Spans)
 		{
+			CheckProjectRadius(draft,span,frame);
 			var link = graph.Connections.Single(c => c.InputNodeId == output.Id && c.InputPort == "runner");
 			var tail = graph.Nodes.Single(n => n.Id == link.OutputNodeId);
 			var lengths = graph.Nodes.Where(n => n.DefinitionId == RunnerNodes.RunnerLength &&
@@ -112,6 +119,13 @@ internal static class RunnerGraphBuilder
 			frame = result.Chain.EndFrame;
 		}
 		return copy;
+	}
+
+	private static void CheckProjectRadius(RunnerDraft draft, CubicSpan span, CadFrame frame)
+	{
+		if (draft.MinimumBendRadius>draft.Diameter/2 &&
+			NativeMethods.EvaluateCubic(new(frame),new(span.B),new(span.C),new(span.D),draft.MinimumBendRadius,out _)!=NativeStatus.Ok)
+			throw new InvalidOperationException($"Bend needs more room for the project minimum of {draft.MinimumBendRadius:F2} mm.");
 	}
 
 	internal static string BendWarning(RunnerEvaluationResult result)

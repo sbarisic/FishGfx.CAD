@@ -5,15 +5,17 @@ namespace FishGfx.ManifoldCad;
 
 internal sealed partial class CadViewport
 {
-	internal CadTessellation PreviewMesh(IEnumerable<RunnerEvaluationResult> runners, CadCollectorSystem system = null, CadCollectorSystem trim = null)
+	// A collector inlet can be reassigned. The flange outline always belongs
+	// to the runner's start mate, including occupied and back-facing ports.
+	internal PortOutline FindPortOutline(Guid mateId)
 	{
-		return EvaluatedMesh(runners, system, id =>
-		{
-			var mate = mates.Find(m => m.Id == id);
-			return ports.Find(p => p.Descriptor.Topology.PartId == mate.PartId &&
-				p.Descriptor.Topology.TopologyId == mate.TopologyId)?.Outline;
-		}, trim);
+		var mate = mates.Find(m => m.Id == mateId);
+		return ports.Find(p => p.Descriptor.Topology.PartId == mate.PartId &&
+			p.Descriptor.Topology.TopologyId == mate.TopologyId)?.Outline;
 	}
+
+	internal CadTessellation PreviewMesh(IEnumerable<RunnerEvaluationResult> runners, CadCollectorSystem system = null, CadCollectorSystem trim = null)
+		=> EvaluatedMesh(runners, system, FindPortOutline, trim);
 
 	// A committed preview needs face provenance and picking, unlike the transient
 	// construction mesh. Build it once when the matching evaluation is published.

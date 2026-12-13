@@ -12,6 +12,7 @@ internal sealed partial class ManifoldCadApplication
 	private void UpdateCurveEdit(Vector2 local, Vector2 mouse, bool available, bool click, bool keys, float height)
 	{
 		viewport.CurveHover = null;
+		if (Reviewing) return;
 		if (builder.Draft is { } draft)
 		{
 			if (keys && input.WasKeyPressed(Key.Tab)) draft.Plane = (draft.Plane + 1) % 3;
@@ -30,9 +31,9 @@ internal sealed partial class ManifoldCadApplication
 			if (draft.ExtensionRadii.Count > 0)
 			{
 				double minimum = draft.ExtensionRadii.Min();
-				builder.Warning = minimum <= draft.Diameter / 2;
+				builder.Warning = minimum <= Math.Max(draft.MinimumBendRadius,draft.Diameter / 2);
 				if (builder.Warning)
-					builder.Measurement = $"Tight bend   R ~{minimum:F1} mm   Need > {draft.Diameter / 2:F1} mm";
+					builder.Measurement = $"Tight bend   R ~{minimum:F1} mm   Need > {Math.Max(draft.MinimumBendRadius,draft.Diameter / 2):F1} mm";
 			}
 			if (keys && input.WasKeyPressed(Key.Enter)) FinishExtension();
 			return;
@@ -56,7 +57,7 @@ internal sealed partial class ManifoldCadApplication
 		}
 	}
 
-	private bool HasSelectedSection => builder.Tool == BuildTool.CurveEdit && builder.Draft == null &&
+	private bool HasSelectedSection => !Reviewing && builder.Tool == BuildTool.CurveEdit && builder.Draft == null &&
 		viewport.Dragging == null && !viewport.TangentSelected &&
 		nodeCanvas.SelectedNode?.DefinitionId == RunnerNodes.CubicBezier;
 
@@ -89,6 +90,7 @@ internal sealed partial class ManifoldCadApplication
 			extensionRevision = runner.EditRevision;
 			builder.Draft = new RunnerDraft(mate, part)
 			{
+				MinimumBendRadius = project.CurveSettings.MinimumRadius,
 				ExtensionFrame = current.Chain.EndFrame,
 				Diameter = 2 * current.Chain.ActiveProfile.ApproximateOuterRadiusMillimetres,
 			};
@@ -97,6 +99,7 @@ internal sealed partial class ManifoldCadApplication
 			return;
 		}
 		if (nodeCanvas.SelectedNode?.Id != hit.Node) nodeCanvas.SelectBySource(hit.Node, ActiveGraph);
+		if (!ui.InspectorOpen && !ui.ReferenceOpen) ui.Inspect(true);
 		if (hit.Handle is { } kind)
 		{
 			lastNode = null;
@@ -111,6 +114,7 @@ internal sealed partial class ManifoldCadApplication
 			EditWaypoint(nodeCanvas.SelectedNode, true, hit.Position);
 			return;
 		}
+		if (input.WasMouseButtonPressed(MouseButton.Left)) viewport.StartPull(local,hit.Position);
 		lastNode = hit.Node;
 		lastClick = now;
 		lastClickMouse = mouse;
@@ -130,11 +134,15 @@ internal sealed partial class ManifoldCadApplication
 			HasPendingRegeneration())
 			throw new InvalidOperationException("The runner changed. Cancel and select the free end again.");
 		var copy = RunnerGraphBuilder.ExtendAsync(document, project, runner, builder.Draft).GetAwaiter().GetResult();
+		var before = BeginChange(runner);
+		foreach (var added in copy.Graph.Nodes.Where(n => n.DefinitionId == RunnerNodes.CubicBezier &&
+			runner.Graph.Nodes.All(old => old.Id != n.Id))) runner.CurveRules[added.Id] = new(CurveTangentMode.Automatic);
 		runner.Graph = copy.Graph;
-		CommitRunnerOrSystemEdit(runner);
+		CommitCurve(runner);
 		builder.Reset();
 		var output = ActiveGraph.Nodes.Single(n => n.DefinitionId == RunnerNodes.RunnerOutput);
 		nodeCanvas.SelectBySource(ActiveGraph.Connections.Single(c => c.InputNodeId == output.Id).OutputNodeId, ActiveGraph);
+		EndChange(before);
 		RegenerateRunner(runner);
 	}
 }

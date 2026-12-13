@@ -103,7 +103,7 @@ public sealed class CadCollectorSystem
 	public double OutletArea => Math.PI * OutletBore * OutletBore / 4;
 
 
-	// Compact profiles use MergeLength from the inlet plane to the outlet.
+	// MergeLength is the axial distance from the inlet centers to the outlet.
 	// OutletStubLength is retained only for old projects.
 	public PipeProfile OutletProfile { get; set; } = new(63.5, 2);
 
@@ -269,7 +269,7 @@ public sealed class CadCollectorSystem
 					OuterRadiusMillimetres = inlet.BranchOuterRadiusMillimetres,
 					IsFeasible = true,
 					Spans = [
-						new() { Control1Local = start+a, Control2Local = join-a, EndLocal = join },
+						new() { Control1Local = start + inlet.LocalFrame.Tangent * (a.X / inlet.LocalFrame.Tangent.X), Control2Local = join-a, EndLocal = join },
 						new() { Control1Local = join+b, Control2Local = -b, EndLocal = CadPoint3.Zero }
 					]
 				};

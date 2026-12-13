@@ -223,6 +223,7 @@ typedef struct fgcad_collector_system_spec
 	/* Bore zero selects the plain area-preserving outlet. Dimensions are diameters and axial distances in mm. */
 	double flange_bore, flange_neck, flange_diameter, flange_pilot;
 	double flange_projection, flange_back, flange_apex, flange_shoulder;
+	uint32_t assembly_mode; /* 0 boolean, 1 experimental sewing, 2 OBB, 3 serial retry, 4 original */
 } fgcad_collector_system_spec;
 
 typedef enum fgcad_build_cache_flags
@@ -233,6 +234,7 @@ typedef enum fgcad_build_cache_flags
 	FGCAD_CACHE_COLLECTOR_BODY = 1 << 2,
 	FGCAD_CACHE_SYSTEM_ASSEMBLY = 1 << 3,
 	FGCAD_CACHE_TESSELLATION = 1 << 4,
+	FGCAD_CACHE_GAS_OVERLAP = 1 << 5,
 } fgcad_build_cache_flags;
 
 typedef struct fgcad_build_metrics
@@ -265,6 +267,9 @@ typedef struct fgcad_build_metrics
 	uint32_t face_count;
 	uint32_t edge_count;
 	uint32_t vertex_count;
+	uint32_t fallback_count;
+	uint64_t runner_gas_us, overlap_us, gas_fusion_us, gas_validation_us;
+	uint64_t metal_fusion_us, provenance_us, clearance_us;
 } fgcad_build_metrics;
 
 typedef enum fgcad_cfd_path_kind
@@ -390,6 +395,10 @@ FGCAD_API fgcad_status fgcad_document_get_mate_frame(
 	fgcad_frame* frame,
 	double* radius
 );
+FGCAD_API fgcad_status fgcad_document_unbind_topology_selector(
+	fgcad_document* document,
+	const char* selector_id
+);
 FGCAD_API fgcad_status fgcad_document_bind_topology_selector(
 	fgcad_document* document,
 	const char* selector_id,
@@ -403,6 +412,22 @@ FGCAD_API fgcad_status fgcad_document_build_runner(
 	const fgcad_runner_feature* features,
 	size_t feature_count
 );
+typedef struct fgcad_member_job
+{
+	const char* id;
+	const char* name;
+	size_t feature_count;
+} fgcad_member_job;
+
+/* Feature ranges are consecutive, in job order. No publication until the collector commits. */
+FGCAD_API fgcad_status fgcad_document_build_members(
+	fgcad_document* document, const fgcad_member_job* jobs, size_t count,
+	const fgcad_runner_feature* features, size_t feature_count, uint32_t workers
+);
+
+/* Borrowed UTF-8 data valid until the next manifest request on this thread. */
+FGCAD_API fgcad_status fgcad_document_gas_manifest(fgcad_document* document, const char** json);
+
 FGCAD_API fgcad_status fgcad_document_begin_runner_build(
 	fgcad_document* document,
 	const char* runner_id
@@ -454,6 +479,19 @@ FGCAD_API fgcad_status fgcad_document_rename_collector_system(
 	const char* system_id,
 	const char* name
 );
+typedef struct fgcad_geometry_measurement
+{
+	double metal_volume, metal_area, gas_volume, gas_area;
+	fgcad_point3 minimum, maximum;
+} fgcad_geometry_measurement;
+
+/* Expensive, explicit acceptance measurement. Excluded from build timings. */
+FGCAD_API fgcad_status fgcad_document_common_volume(
+	fgcad_document* document, const char* first, const char* second, double* volume);
+
+FGCAD_API fgcad_status fgcad_document_measure_geometry(
+	fgcad_document* document, const char* owner_id, fgcad_geometry_measurement* result);
+
 FGCAD_API fgcad_status fgcad_document_get_build_metrics(
 	fgcad_document* document,
 	const char* owner_id,
@@ -512,6 +550,31 @@ FGCAD_API fgcad_status fgcad_document_load_xcaf(
 	fgcad_document* document,
 	const char* path_utf8
 );
+typedef struct fgcad_flange_finish {
+    double radius, clearance, added_volume;
+    int32_t limiting_port, limiting_feature;
+    uint64_t generation;
+    fgcad_point3 nearest;
+} fgcad_flange_finish;
+
+FGCAD_API fgcad_status fgcad_document_finish_flange(
+    fgcad_document* document, const fgcad_point3* centers, int32_t count,
+    fgcad_flange_finish* result, fgcad_tessellation** mesh);
+typedef struct fgcad_turbo_placement
+{
+	fgcad_frame inlet;
+	fgcad_frame compressor;
+	fgcad_point3 rod_start;
+	fgcad_point3 rod_end;
+} fgcad_turbo_placement;
+
+FGCAD_API fgcad_status fgcad_document_export_turbo_fit(
+	fgcad_document* document, uint64_t generation, const fgcad_turbo_placement* placements,
+	int32_t count, const char* assets_utf8, const char* path_utf8);
+
+FGCAD_API fgcad_status fgcad_document_export_finished_step(
+    fgcad_document* document, uint64_t generation, const char* path_utf8);
+
 FGCAD_API fgcad_status fgcad_document_export_step_ap242(
 	fgcad_document* document,
 	const char* path_utf8

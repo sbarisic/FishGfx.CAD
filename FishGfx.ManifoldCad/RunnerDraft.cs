@@ -18,6 +18,19 @@ internal readonly record struct CubicSpan(CadPoint3 A, CadPoint3 B, CadPoint3 C,
 		return (new(A, ab, abc, point), new(point, bcd, cd, D));
 	}
 
+	internal double NearestParameter(CadPoint3 hit)
+	{
+		var span=this;
+		double t=Enumerable.Range(0,101).MinBy(i=>(span.At(i/100d)-hit).LengthSquared)/100d;
+		double a=Math.Max(0.001,t-0.01),b=Math.Min(0.999,t+0.01);
+		for(int j=0;j<32;j++)
+		{
+			double x=(2*a+b)/3,y=(a+2*b)/3;
+			if((At(x)-hit).LengthSquared<(At(y)-hit).LengthSquared) b=y; else a=x;
+		}
+		return (a+b)*0.5;
+	}
+
 	internal CadPoint3 At(double t)
 	{
 		double s = 1 - t;
@@ -53,6 +66,7 @@ internal sealed class RunnerDraft(CadMate mate, CadPart part)
 	internal CadFrame? ExtensionFrame { get; init; }
 	internal bool IsExtension => ExtensionFrame.HasValue;
 	internal CadFrame Frame => ExtensionFrame ?? Mate.LocalFrame.Value.Transformed(Part.Transform);
+	internal double MinimumBendRadius;
 	internal double Loft => !IsExtension && Mate.Topology.Value.Kind == CadTopologyKind.ClosedProfile ? LoftLength : 0;
 	internal double LoftLength = 30, Diameter = 42.4, Wall = 2;
 	internal CadPoint3 Start => Frame.Origin + Frame.Tangent * Loft;
@@ -61,6 +75,8 @@ internal sealed class RunnerDraft(CadMate mate, CadPart part)
 	internal readonly List<double> ExtensionRadii = new();
 	internal CadPoint3? Cursor;
 	internal PortOutline Opening { get; init; }
+	// An existing loft can have a different wall at the flange and at the pipe.
+	internal double? EvaluatedOpeningWall;
 	internal int Plane = 1;
 	internal CadPoint3 Anchor => Points.Count == 0 ? Start : Points[^1];
 	internal CadPoint3 PlaneNormal => Plane switch { 0 => new(0,0,1), 1 => new(0,1,0), _ => new(1,0,0) };
@@ -79,40 +95,6 @@ internal sealed class RunnerDraft(CadMate mate, CadPart part)
 			Points[i] -= f.Tangent * (2 * CadPoint3.Dot(Points[i] - f.Origin, f.Tangent));
 		Mate.Flip();
 		Cursor = null;
-	}
-
-	// Keep placed points, the incoming tangent and all shared tangents fixed.
-	// Only the free end can turn further to round off a tight approach.
-	private CubicSpan FitExtension(CubicSpan original, CadPoint3 entry, CadPoint3 exit, bool freeEnd)
-	{
-		var chord = original.D - original.A;
-		double length = chord.Length;
-		var axis = CadPoint3.Cross(entry, exit);
-		double angle = Math.Acos(Math.Clamp(CadPoint3.Dot(entry, exit), -1, 1));
-		// Do not rotate the free tangent past a half-turn from the incoming direction.
-		double maxTurn = Math.Min(angle, Math.PI - angle);
-		int turns = freeEnd && axis.LengthSquared > 1e-12 ? 8 : 0;
-		double target = (Diameter / 2) * 1.01; // Leave 1% clearance for the sampled fit.
-		ReadOnlySpan<double> scales = [1d/3, 0.4, 0.25, 0.5, 0.2, 0.6, 0.7];
-		for (int step = 0; step <= turns; ++step)
-		{
-			var outgoing = step == 0 ? exit : CadFrame.RotateAround(exit, axis, maxTurn * step / turns);
-			double bestRadius = target;
-			CubicSpan best = original;
-			foreach (double startScale in scales)
-			foreach (double endScale in scales)
-			{
-				var candidate = new CubicSpan(original.A, original.A + entry * (length * startScale),
-					original.D - outgoing * (length * endScale), original.D);
-				if (candidate.MinimumRadius(16, bestRadius) <= bestRadius) continue;
-				double radius = candidate.MinimumRadius(64, bestRadius);
-				if (radius <= bestRadius) continue;
-				best = candidate;
-				bestRadius = radius;
-			}
-			if (bestRadius > target) return best;
-		}
-		return original;
 	}
 
 	internal void Smooth(bool includeCursor)
@@ -138,16 +120,14 @@ internal sealed class RunnerDraft(CadMate mate, CadPart part)
 			}
 			double handle = chord.Length / 3;
 			var span = new CubicSpan(start, start + tangent * handle, end - exit * handle, end);
-			if (IsExtension)
+			var required=Math.Max(MinimumBendRadius,Diameter/2);
+			double minimum = span.MinimumRadius();
+			if (minimum <= required)
 			{
-				double minimum = span.MinimumRadius();
-				if (minimum <= Diameter / 2)
-				{
-					span = FitExtension(span, tangent, exit, i == count - 1);
-					minimum = span.MinimumRadius();
-				}
-				ExtensionRadii.Add(minimum);
+				span = CurveFitSolver.Fit(span,required,tangent,exit,i==count-1);
+				minimum = span.MinimumRadius();
 			}
+			if (IsExtension) ExtensionRadii.Add(minimum);
 			Spans.Add(span);
 			start = end;
 			tangent = exit;

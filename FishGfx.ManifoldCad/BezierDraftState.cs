@@ -123,6 +123,14 @@ internal sealed class BezierDraftState
 		};
 	}
 
+	internal void Preview(CubicSpan span)
+	{
+		StartHandleLength = (span.B - span.A).Length;
+		Control2Local = ToLocal(span.C);
+		EndLocal = ToLocal(span.D);
+		IsDirty = true;
+	}
+
 	internal bool MoveWorldPoint(RunnerPathPointKind kind, CadPoint3 worldPoint)
 	{
 		if (!CanEdit(kind))

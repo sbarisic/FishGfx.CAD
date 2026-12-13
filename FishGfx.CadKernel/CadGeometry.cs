@@ -165,6 +165,25 @@ public readonly record struct CadTransform(CadPoint3 Translation, CadQuaternion 
 public readonly record struct CadFrame
 {
 	[JsonConstructor]
+	internal CadFrame(CadPoint3 origin, CadPoint3 tangent, CadPoint3 normal, CadPoint3 binormal)
+		: this(origin, tangent, normal)
+	{
+		// Avoid a second normalization of serialized orthonormal axes. Even
+		// one ulp can change the world inlet origins used as exact cache keys.
+		// Recompute the third axis, and keep the validated constructor result
+		// for incomplete, non-unit or skewed frames.
+		const double tolerance = 1e-15;
+		if (Math.Abs(tangent.LengthSquared - 1) <= tolerance &&
+			Math.Abs(normal.LengthSquared - 1) <= tolerance &&
+			Math.Abs(CadPoint3.Dot(tangent, normal)) <= tolerance &&
+			(CadPoint3.Cross(tangent, normal) - binormal).LengthSquared <= tolerance*tolerance)
+		{
+			Tangent = tangent;
+			Normal = normal;
+			Binormal = CadPoint3.Cross(tangent, normal).Normalized();
+		}
+	}
+
 	public CadFrame(CadPoint3 origin, CadPoint3 tangent, CadPoint3 normal)
 	{
 		if (!origin.IsFinite || !tangent.IsFinite || !normal.IsFinite)

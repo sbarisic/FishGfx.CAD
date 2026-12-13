@@ -18,6 +18,7 @@ internal sealed class ReferenceMeshRenderer : IDisposable
 	private ShaderProgram shader;
 	private int uploaded;
 	private long lastMotion;
+	internal volatile CadTriangleBvh Proximity;
 	internal ReferenceMeshState State;
 	internal PlyReferenceLoader Source { get; private set; }
 	internal Matrix4x4 Model => State.Model(Source.Center);
@@ -32,8 +33,19 @@ internal sealed class ReferenceMeshRenderer : IDisposable
 		worker = Task.Run(() =>
 		{
 			Source = new PlyReferenceLoader(state.SourcePath, token);
+			ReferenceLevel coarse=null;
 			for (int i = 0; i < levels.Length; i++)
-				ready.Enqueue(Source.Simplify(i, token));
+			{
+				var level=Source.Simplify(i,token);
+				coarse ??= level;
+				ready.Enqueue(level);
+			}
+			token.ThrowIfCancellationRequested();
+			Proximity=new CadTriangleBvh(new CadTessellation
+			{
+				Vertices=coarse.Positions.Select(p=>new CadMeshVertex(p.X,p.Y,p.Z,0,0,1)).ToArray(),
+				Indices=coarse.Indices, Faces=new[]{new CadFaceRange(1,null,0,coarse.Indices.Length)}
+			});
 		}, token);
 	}
 
@@ -125,6 +137,28 @@ internal sealed class ReferenceMeshRenderer : IDisposable
 		return graphics.CreateShaderProgram(vs, fs);
 	}
 
+	private Task<TurboScanAnalysis.Samples> samples;
+	private double sampleScale;
+	private CancellationTokenSource sampling;
+	internal Task<TurboScanAnalysis.Samples> TurboSamples()
+	{
+		if(samples!=null && sampleScale==State.Scale) return samples;
+		sampleScale=State.Scale;
+		sampling?.Cancel();
+		sampling?.Dispose();
+		sampling=new();
+		var token=sampling.Token;
+		float scale=(float)sampleScale;
+		// Serialize readers so even a superseded scale job is joined before unmapping.
+		samples=(samples??Task.FromResult<TurboScanAnalysis.Samples>(null)).ContinueWith(previous=>
+		{
+			_ = previous.Exception;
+			token.ThrowIfCancellationRequested();
+			return TurboScanAnalysis.Samples.Build(Source.TurboSamples(scale,token),scale);
+		},CancellationToken.None,TaskContinuationOptions.None,TaskScheduler.Default);
+		return samples;
+	}
+
 	public void Dispose()
 	{
 		cancellation.Cancel();
@@ -132,9 +166,11 @@ internal sealed class ReferenceMeshRenderer : IDisposable
 		layer?.Dispose();
 		shader?.Dispose();
 		// The worker can still be reading the map after an import was superseded.
-		_ = worker.ContinueWith(t =>
+		sampling?.Cancel();
+		_ = Task.WhenAll(worker,samples??Task.CompletedTask).ContinueWith(t =>
 		{
 			_ = t.Exception;
+			sampling?.Dispose();
 			Source?.Dispose();
 			cancellation.Dispose();
 		}, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);

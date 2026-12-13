@@ -170,6 +170,15 @@ internal sealed partial class ManifoldCadApplication
 			case "Measure": BeginScanEdit(ReferenceTool.Measure); break;
 			case "Match Points": BeginScanEdit(ReferenceTool.Match); break;
 			case "Set Scale": BeginScanEdit(ReferenceTool.Scale); break;
+			case "Flip X": case "Flip Y": case "Flip Z":
+				if (state == null || state.Locked || loadingScan != null ||
+					viewport.ScanTool is not (ReferenceTool.None or ReferenceTool.Move or ReferenceTool.Rotate)) return;
+				if (!viewport.EditingScan) BeginScanEdit(ReferenceTool.Move);
+				if (command == "Flip X") state.FlipX = !state.FlipX;
+				else if (command == "Flip Y") state.FlipY = !state.FlipY;
+				else state.FlipZ = !state.FlipZ;
+				currentScan.Motion();
+				break;
 			case "Reset":
 				BeginScanEdit(ReferenceTool.Move);
 				viewport.InitialPlacement(currentScan);
@@ -271,7 +280,7 @@ internal sealed partial class ManifoldCadApplication
 		}
 		var state = currentScan.State;
 		for (int i = 0; i < scanPoints.Count; i++)
-			Mark(state.Position + state.Rotation.Rotate(scanPoints[i]) * state.Scale, i, false);
+			Mark(state.ToWorld(scanPoints[i]), i, false);
 		for (int i = 0; i < cadPoints.Count; i++) Mark(cadPoints[i],i,true);
 	}
 }

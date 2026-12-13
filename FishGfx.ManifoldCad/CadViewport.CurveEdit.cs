@@ -13,6 +13,9 @@ internal sealed partial class CadViewport
 	private sealed record CurvePath(RunnerEvaluationResult Result, Guid? BoundNode, CurveSection[] Sections);
 	private readonly Dictionary<Guid, CurvePath> paths = new();
 	internal int CurveCount => paths.Count;
+	internal bool AdvancedHandles { get; set; }
+	private bool ShowArms(Guid id) => AdvancedHandles || DisplayedCurveOverlay?.Identity.ElementId==id ||
+		bezierDraft?.NodeId==id;
 	internal bool TangentSelected => selectedBezierHandle is RunnerPathPointKind.Control1 or RunnerPathPointKind.Control2;
 	internal void DeselectHandle() => selectedBezierHandle = null;
 	internal int FreeEndCount => paths.Values.Count(path => path.Sections.Any(s => s.Free));
@@ -22,7 +25,7 @@ internal sealed partial class CadViewport
 
 	internal void SyncCurves(ManifoldProject project, Dictionary<Guid, RunnerEvaluationResult> evaluations)
 	{
-		if (Builder.Tool != BuildTool.CurveEdit) { paths.Clear(); return; }
+		if (Builder.Tool != BuildTool.CurveEdit && Builder.Routing == null) { paths.Clear(); return; }
 		foreach (var id in paths.Keys.ToArray())
 			if (!project.Runners.Any(r => r.Id == id)) paths.Remove(id);
 		foreach (var runner in project.Runners)
@@ -42,6 +45,7 @@ internal sealed partial class CadViewport
 					result.Success && !boundNode.HasValue && i == features.Count - 1,
 					result.Diagnostics.Any(d => d.NodeId == feature.NodeId && d.Severity == CadDiagnosticSeverity.Error))).ToArray());
 		}
+		CacheClearance(project);
 	}
 
 	private bool Screen(CadPoint3 point, out Vector2 position)
@@ -62,6 +66,7 @@ internal sealed partial class CadViewport
 		CurveHit? best = null;
 		float distanceSquared = 100;
 		foreach (var (id, path) in paths)
+		if (!Isolated.HasValue || Isolated==id)
 		foreach (var section in path.Sections)
 		{
 			var f = section.Feature;
@@ -70,12 +75,14 @@ internal sealed partial class CadViewport
 				return new(id, f.NodeId, null, true, f.ExitFrame.Origin);
 			if (f.Kind != RunnerFeatureKind.CubicBezier) continue;
 			Test(id, f.NodeId, RunnerPathPointKind.End, f.ExitFrame.Origin);
+			if (!ShowArms(f.NodeId) && !section.Invalid) continue;
 			Test(id, f.NodeId, RunnerPathPointKind.Control1, f.Control1);
 			Test(id, f.NodeId, RunnerPathPointKind.Control2, f.Control2);
 		}
 		if (best.HasValue) return best;
 		distanceSquared = 64;
 		foreach (var (id, path) in paths)
+		if (!Isolated.HasValue || Isolated==id)
 		foreach (var section in path.Sections)
 		{
 			if (section.Feature.Kind != RunnerFeatureKind.CubicBezier) continue;
@@ -113,36 +120,100 @@ internal sealed partial class CadViewport
 	internal void BeginCurveDrag(Vector2 local, RunnerPathPointKind kind) =>
 		TryBeginBezierHandle(new(local, Ray(local), null, null, float.PositiveInfinity), kind);
 
+	internal readonly Dictionary<Guid,CubicSpan> Proposed=new();
+	internal CurveEditSession LiveCurve;
+	internal double RadiusTarget;
+	internal bool Curvature=true, Comb;
+
+	private CubicSpan LiveSpan(RunnerFeature feature)
+	{
+		if (LiveCurve != null)
+			for (int i=0; i<LiveCurve.Features.Length; i++)
+				if (LiveCurve.Features[i].NodeId==feature.NodeId) return LiveCurve.Current[i];
+		return CubicSpan.From(feature);
+	}
+
 	private void DrawCurvePaths()
 	{
 		var light = new Color(102, 222, 243);
 		var active = new Color(255, 183, 63);
 		var guide = new Color(114, 139, 158);
-		foreach (var path in paths.Values)
+		foreach (var (id,path) in paths)
+		if (!Isolated.HasValue || Isolated==id)
 		foreach (var section in path.Sections)
 		{
 			var f = section.Feature;
 			bool selected = DisplayedCurveOverlay?.Identity.ElementId == f.NodeId;
 			bool hot = CurveHover?.Node == f.NodeId;
 			var color = selected ? active : hot ? Color.White : section.Invalid ? InvalidCurve : light;
-			if (bezierDraft?.NodeId == f.NodeId)
-			{
-				DrawSpan(new(bezierDraft.Start, bezierDraft.Control1, bezierDraft.Control2, bezierDraft.End),
-					bezierDraft.IsInvalid ? Color.Red : active);
-				continue;
-			}
 			if (f.Kind == RunnerFeatureKind.CubicBezier)
 			{
-				Line(ToVector(f.EntryFrame.Origin), ToVector(f.Control1), guide);
-				Line(ToVector(f.Control2), ToVector(f.ExitFrame.Origin), guide);
+				var span=LiveSpan(f);
+				if (bezierDraft?.NodeId==f.NodeId && LiveCurve==null)
+					span=new(bezierDraft.Start,bezierDraft.Control1,bezierDraft.Control2,bezierDraft.End);
+				if (ShowArms(f.NodeId) || section.Invalid)
+				{
+					Line(ToVector(span.A), ToVector(span.B), guide);
+					Line(ToVector(span.C), ToVector(span.D), guide);
+				}
+				double required=Math.Max(RadiusTarget,f.InputProfile.ApproximateOuterRadiusMillimetres);
+				bool unverified=!path.Result.Success && !section.Invalid && path.Result.Diagnostics.Any(d=>
+					Array.FindIndex(path.Sections,s=>s.Feature.NodeId==d.NodeId) is >=0 and var idx &&
+					Array.IndexOf(path.Sections,section)>idx);
+				var previous=span.A;
+				if (selected && LocalAxes)
+				{
+					var point=CurveEditSession.Point(span,selectedBezierHandle??RunnerPathPointKind.End);
+					double scale=distance*0.055;
+					Line(point.ToVector3(),(point+f.EntryFrame.Tangent*scale).ToVector3(),new(247,96,79));
+					Line(point.ToVector3(),(point+f.EntryFrame.Normal*scale).ToVector3(),new(94,235,136));
+					Line(point.ToVector3(),(point+f.EntryFrame.Binormal*scale).ToVector3(),new(103,173,255));
+				}
+				for (int i=1;i<=48;i++)
+				{
+					double t=i/48d;
+					var p=span.At(t);
+					double ratio=span.Radius(t)/required;
+					var shade=unverified ? guide : ratio<=1 ? InvalidCurve : !Curvature ? color :
+						ratio<1.2 ? new Color(255,136,51) : ratio<1.5 ? new Color(247,218,87) : new Color(68,215,154);
+					if (selected || hot)
+					{
+						var offset=Vector3.Cross((p-previous).ToVector3(),camera.WorldForwardNormal);
+						if(offset.LengthSquared()>1e-10f)
+						{
+							offset=Vector3.Normalize(offset)*distance*0.0016f;
+							Line(ToVector(previous)+offset,ToVector(p)+offset,active);
+							Line(ToVector(previous)-offset,ToVector(p)-offset,active);
+						}
+					}
+					Line(ToVector(previous),ToVector(p),shade);
+					if (Comb && i%2==0)
+					{
+						var normal=span.At(t+0.001)+span.At(t-0.001)-p*2;
+						var tangent=p-previous;
+						normal-=tangent*(CadPoint3.Dot(normal,tangent)/Math.Max(1e-14,tangent.LengthSquared));
+						if (normal.Length>1e-10) Line(ToVector(p),ToVector(p+normal.Normalized()*(required/Math.Max(0.5,ratio))),shade);
+					}
+					previous=p;
+				}
+				if (selected && PullParameter.HasValue) DrawSpan(CubicSpan.From(f),guide);
+				if (selected && SnapGuide.HasValue)
+					Line(ToVector(SnapGuide.Value),ToVector(PullParameter is double t0 ? span.At(t0) :
+						CurveEditSession.Point(span,selectedBezierHandle??RunnerPathPointKind.End)),Color.White);
+				if (selected && LiveCurve?.Ghost is { } ghost)
+					Line(ToVector(CurveEditSession.Point(span,selectedBezierHandle??RunnerPathPointKind.End)),ToVector(ghost),InvalidCurve);
+				continue;
 			}
 			var samples = section.Samples;
 			for (int i = 1; i < samples.Length; i++)
 				Line(ToVector(samples[i-1]), ToVector(samples[i]), color);
 		}
+		if (double.IsFinite(Gap.Gap))
+			Line(Gap.A.ToVector3(),Gap.B.ToVector3(),Gap.Gap<DesiredGap?InvalidCurve:Color.White);
+		foreach (var proposed in Proposed.Values) DrawSpan(proposed,Color.White);
 		if (Builder.Draft is { } draft)
 			for (int i = 0; i < draft.Spans.Count; i++)
-				DrawSpan(draft.Spans[i], draft.ExtensionRadii[i] <= draft.Diameter / 2 ? InvalidCurve : active);
+				DrawSpan(draft.Spans[i], draft.ExtensionRadii[i] <= Math.Max(draft.MinimumBendRadius,draft.Diameter / 2) ? InvalidCurve : active);
 
 		void DrawSpan(CubicSpan span, Color color)
 		{
@@ -174,6 +245,7 @@ internal sealed partial class CadViewport
 		var cyan = new Color(70, 216, 240);
 		var amber = new Color(255, 183, 63);
 		foreach (var (id, path) in paths)
+		if (!Isolated.HasValue || Isolated==id)
 		foreach (var section in path.Sections)
 		{
 			var f = section.Feature;
@@ -181,10 +253,32 @@ internal sealed partial class CadViewport
 			var end = drag?.End ?? f.ExitFrame.Origin;
 			if (f.Kind == RunnerFeatureKind.CubicBezier)
 			{
+				var span=LiveSpan(f);
+				end=drag?.End ?? span.D;
+				if (DisplayedCurveOverlay?.Identity.ElementId == f.NodeId || section.Invalid)
+				{
+					var analysis=CurveAnalysis.Measure(span);
+					if (double.IsFinite(analysis.Radius) && Screen(analysis.Position,out var mark))
+					{
+						mark+=bounds.Minimum;
+						var ink=analysis.Radius<=Math.Max(RadiusTarget,f.InputProfile.ApproximateOuterRadiusMillimetres) || section.Invalid ? InvalidCurve : amber;
+						pass.FillRectangle(mark.X-5,mark.Y-5,10,10,dark);
+						pass.FillRectangle(mark.X-3,mark.Y-3,6,6,ink);
+					}
+				}
+				if (drag!=null && LiveCurve?.Ghost is { } target && Screen(target,out var ghost))
+				{
+					ghost+=bounds.Minimum;
+					pass.FillRectangle(ghost.X-6,ghost.Y-6,12,12,InvalidCurve);
+					pass.FillRectangle(ghost.X-4,ghost.Y-4,8,8,dark);
+				}
 				var color = section.Invalid && drag == null ? InvalidCurve
 					: DisplayedCurveOverlay?.Identity.ElementId == f.NodeId ? amber : cyan;
-				Point(f.NodeId, drag?.Control1 ?? f.Control1, RunnerPathPointKind.Control1, color, 7);
-				Point(f.NodeId, drag?.Control2 ?? f.Control2, RunnerPathPointKind.Control2, section.Locked ? grey : color, 7);
+				if (ShowArms(f.NodeId) || section.Invalid)
+				{
+					Point(f.NodeId, drag?.Control1 ?? span.B, RunnerPathPointKind.Control1, color, 7);
+					Point(f.NodeId, drag?.Control2 ?? span.C, RunnerPathPointKind.Control2, section.Locked ? grey : color, 7);
+				}
 				Point(f.NodeId, end, RunnerPathPointKind.End, section.Locked ? grey : color, 11);
 			}
 			if (section.Free && Builder.Draft == null && drag == null && Screen(end, out var p))
@@ -205,6 +299,8 @@ internal sealed partial class CadViewport
 			if (CurveHover is { } hit && hit.Node == node && hit.Handle == kind) { size += 3; color = Color.White; }
 			curveHandles.Add(p + bounds.Minimum);
 			p += bounds.Minimum - new Vector2(size / 2);
+			if (DisplayedCurveOverlay?.Identity.ElementId == node && selectedBezierHandle == kind)
+				pass.FillRectangle(p.X-4,p.Y-4,size+8,size+8,Color.White);
 			pass.FillRectangle(p.X-2,p.Y-2,size+4,size+4,dark);
 			pass.FillRectangle(p.X,p.Y,size,size,color);
 		}

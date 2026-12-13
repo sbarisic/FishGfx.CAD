@@ -2,7 +2,7 @@
 
 uint32_t fgcad_api_version(void)
 {
-	return 14;
+	return 16;
 }
 
 const char* fgcad_last_error(void)

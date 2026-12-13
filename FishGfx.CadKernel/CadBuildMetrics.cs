@@ -1,5 +1,7 @@
 namespace FishGfx.Cad;
 
+internal enum CollectorAssembly : uint { Boolean, Sew, Obb, Retry, Classic }
+
 [Flags]
 public enum CadBuildCacheLayers
 {
@@ -9,6 +11,7 @@ public enum CadBuildCacheLayers
 	CollectorBody = 1 << 2,
 	SystemAssembly = 1 << 3,
 	Tessellation = 1 << 4,
+	GasOverlap = 1 << 5,
 }
 
 public readonly record struct CadTopologyMetrics(
@@ -42,7 +45,16 @@ public readonly record struct CadBuildStageMetrics(
 	TimeSpan Merge,
 	TimeSpan Validation,
 	TimeSpan Tessellation
-);
+)
+{
+	public TimeSpan RunnerGas { get; init; }
+	public TimeSpan Overlap { get; init; }
+	public TimeSpan GasFusion { get; init; }
+	public TimeSpan GasValidation { get; init; }
+	public TimeSpan MetalFusion { get; init; }
+	public TimeSpan Provenance { get; init; }
+	public TimeSpan OutletClearance { get; init; }
+}
 
 public readonly record struct CadBuildMetrics(
 	ulong Revision,
@@ -52,4 +64,7 @@ public readonly record struct CadBuildMetrics(
 	double MeasuredGapMillimetres,
 	double SelectedToleranceMillimetres,
 	CadTopologyMetrics Topology
-);
+)
+{
+	public uint FallbackCount { get; init; }
+}

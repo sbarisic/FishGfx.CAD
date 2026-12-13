@@ -477,9 +477,14 @@ fgcad_status fgcad_document_build_collector_system(
 			++metrics.validation_count;
 			return TopoDS_Shape(result);
 		};
-		auto fuse_all = [](const std::vector<TopoDS_Shape>& values,
+		const bool sew_interfaces = system->assembly_mode == 1;
+		const bool use_obb = system->assembly_mode == 2;
+		// In the default Boolean path prune only the final, expensive multi-runner
+		// intersection searches. Wall construction and overlap proofs stay unchanged.
+		const bool prune_assembly = use_obb || system->assembly_mode == 0;
+		if (system->assembly_mode == 3) ++metrics.fallback_count;
+		auto fuse_all = [use_obb, prune_assembly](const std::vector<TopoDS_Shape>& values,
 			bool glue,
-			std::vector<runner_source>* sources,
 			double fuzzy_value = 1.0e-3,
 			bool run_parallel = true)
 		{
@@ -516,6 +521,7 @@ fgcad_status fgcad_document_build_collector_system(
 			fuse.SetTools(tools);
 			fuse.SetNonDestructive(true);
 			fuse.SetRunParallel(run_parallel);
+			fuse.SetUseOBB(use_obb || (glue && prune_assembly));
 			fuse.SetToFillHistory(false);
 			if (glue) fuse.SetGlue(BOPAlgo_GlueShift);
 			fuse.SetFuzzyValue(fuzzy_value);
@@ -527,235 +533,13 @@ fgcad_status fgcad_document_build_collector_system(
 					+ std::to_string(unique_values.size())
 					+ " inputs.");
 			}
-			if (sources != nullptr)
-			{
-				remap_sources_to_result_surfaces(fuse.Shape(), *sources);
-				size_t result_solid_count = 0;
-				for (TopExp_Explorer explorer(
-						fuse.Shape(),
-						TopAbs_SOLID);
-					explorer.More();
-					explorer.Next())
-				{
-					++result_solid_count;
-				}
-				append_native_log(
-					"collector",
-					"Multi-argument wall fusion produced "
-						+ std::to_string(result_solid_count)
-						+ " solid(s) from "
-						+ std::to_string(unique_values.size())
-						+ " inputs.");
-			}
 			return fuse.Shape();
-		};
-		auto fuse_sequential = [](const std::vector<TopoDS_Shape>& values,
-			std::vector<runner_source>* sources)
-		{
-			std::vector<TopoDS_Shape> unique_values;
-			unique_values.reserve(values.size());
-			for (const TopoDS_Shape& value : values)
-			{
-				if (value.IsNull())
-				{
-					throw std::invalid_argument(
-						"A sequential collector fusion input cannot be null.");
-				}
-				if (std::none_of(
-					unique_values.begin(),
-					unique_values.end(),
-					[&](const TopoDS_Shape& existing)
-					{
-						return existing.IsSame(value);
-					}))
-				{
-					unique_values.push_back(value);
-				}
-			}
-			if (unique_values.empty())
-			{
-				throw std::invalid_argument(
-					"A sequential collector fusion cannot be empty.");
-			}
-			TopoDS_Shape result = unique_values.front();
-			for (size_t index = 1; index < unique_values.size(); ++index)
-			{
-				BRepAlgoAPI_Fuse fuse;
-				NCollection_List<TopoDS_Shape> arguments;
-				NCollection_List<TopoDS_Shape> tools;
-				arguments.Append(result);
-				tools.Append(unique_values[index]);
-				fuse.SetArguments(arguments);
-				fuse.SetTools(tools);
-				fuse.SetNonDestructive(true);
-				fuse.SetRunParallel(true);
-				fuse.SetToFillHistory(false);
-				fuse.SetFuzzyValue(1.0e-3);
-				fuse.Build();
-				if (!fuse.IsDone() || fuse.Shape().IsNull())
-				{
-					throw std::runtime_error(
-						"Sequential collector fusion failed at input "
-						+ std::to_string(index + 1)
-						+ " of "
-						+ std::to_string(unique_values.size())
-						+ ".");
-				}
-				if (sources != nullptr)
-				{
-					remap_sources_to_result_surfaces(fuse.Shape(), *sources);
-				}
-				result = fuse.Shape();
-			}
-			return result;
 		};
 		auto solid_count = [](const TopoDS_Shape& shape)
 		{
 			size_t count = 0;
 			for (TopExp_Explorer explorer(shape, TopAbs_SOLID); explorer.More(); explorer.Next()) ++count;
 			return count;
-		};
-		auto try_connected_fusion = [&](const std::vector<TopoDS_Shape>& values,
-			std::vector<runner_source>* sources,
-			TopoDS_Shape& output)
-		{
-			auto preserves_input_extent_and_volume = [&](const TopoDS_Shape& candidate)
-			{
-				Bnd_Box input_bounds;
-				double largest_input_volume = 0;
-				for (const TopoDS_Shape& value : values)
-				{
-					BRepBndLib::Add(value, input_bounds);
-					GProp_GProps input_properties;
-					BRepGProp::VolumeProperties(value, input_properties);
-					largest_input_volume = std::max(
-						largest_input_volume,
-						std::abs(input_properties.Mass()));
-				}
-				Bnd_Box candidate_bounds;
-				BRepBndLib::Add(candidate, candidate_bounds);
-				if (input_bounds.IsVoid() || candidate_bounds.IsVoid())
-				{
-					return false;
-				}
-				double input_min_x = 0;
-				double input_min_y = 0;
-				double input_min_z = 0;
-				double input_max_x = 0;
-				double input_max_y = 0;
-				double input_max_z = 0;
-				double candidate_min_x = 0;
-				double candidate_min_y = 0;
-				double candidate_min_z = 0;
-				double candidate_max_x = 0;
-				double candidate_max_y = 0;
-				double candidate_max_z = 0;
-				input_bounds.Get(
-					input_min_x,
-					input_min_y,
-					input_min_z,
-					input_max_x,
-					input_max_y,
-					input_max_z);
-				candidate_bounds.Get(
-					candidate_min_x,
-					candidate_min_y,
-					candidate_min_z,
-					candidate_max_x,
-					candidate_max_y,
-					candidate_max_z);
-				constexpr double bounds_tolerance = 1.0e-2;
-				bool preserves_bounds =
-					candidate_min_x <= input_min_x + bounds_tolerance
-					&& candidate_min_y <= input_min_y + bounds_tolerance
-					&& candidate_min_z <= input_min_z + bounds_tolerance
-					&& candidate_max_x >= input_max_x - bounds_tolerance
-					&& candidate_max_y >= input_max_y - bounds_tolerance
-					&& candidate_max_z >= input_max_z - bounds_tolerance;
-				double maximum_bounds_loss = std::max({
-					candidate_min_x - input_min_x,
-					candidate_min_y - input_min_y,
-					candidate_min_z - input_min_z,
-					input_max_x - candidate_max_x,
-					input_max_y - candidate_max_y,
-					input_max_z - candidate_max_z,
-					0.0
-				});
-				GProp_GProps candidate_properties;
-				BRepGProp::VolumeProperties(candidate, candidate_properties);
-				double candidate_volume = std::abs(candidate_properties.Mass());
-				bool preserves_volume = candidate_volume
-					>= largest_input_volume * (1.0 - 1.0e-6);
-				append_native_log(
-					"collector",
-					"Fusion preservation check: candidateVolume="
-						+ std::to_string(candidate_volume)
-						+ "; largestInputVolume="
-						+ std::to_string(largest_input_volume)
-						+ "; bounds="
-						+ (preserves_bounds ? "preserved" : "lost")
-						+ "; maximumBoundsLoss="
-						+ std::to_string(maximum_bounds_loss)
-						+ "; candidateBounds=["
-						+ std::to_string(candidate_min_x) + ","
-						+ std::to_string(candidate_min_y) + ","
-						+ std::to_string(candidate_min_z) + "]-["
-						+ std::to_string(candidate_max_x) + ","
-						+ std::to_string(candidate_max_y) + ","
-						+ std::to_string(candidate_max_z) + "]"
-						+ "; volume="
-						+ (preserves_volume ? "preserved" : "lost"));
-				return preserves_bounds && preserves_volume;
-			};
-			auto try_operation = [&](int mode)
-			{
-				bool sequential = mode == 1;
-				bool glue = mode == 2;
-				std::vector<runner_source> staged_sources;
-				std::vector<runner_source>* staged_source_pointer = nullptr;
-				if (sources != nullptr)
-				{
-					staged_sources = *sources;
-					staged_source_pointer = &staged_sources;
-				}
-				try
-				{
-					TopoDS_Shape candidate = sequential
-						? fuse_sequential(values, staged_source_pointer)
-						: fuse_all(
-							values,
-							glue,
-							staged_source_pointer);
-					if (candidate.IsNull()
-						|| solid_count(candidate) != 1
-						|| !BRepCheck_Analyzer(candidate, true).IsValid()
-						|| !preserves_input_extent_and_volume(candidate))
-					{
-						return false;
-					}
-					output = std::move(candidate);
-					if (sources != nullptr)
-					{
-						*sources = std::move(staged_sources);
-					}
-					return true;
-				}
-				catch (const std::exception& error)
-				{
-					append_native_log(
-						"collector",
-						std::string(sequential
-							? "Sequential staged fusion failed: "
-							: glue
-								? "Glue-shift staged fusion failed: "
-								: "Multi-argument staged fusion failed: ")
-							+ error.what());
-					return false;
-				}
-			};
-			return try_operation(0)
-				|| try_operation(1)
-				|| try_operation(2);
 		};
 		auto same_point = [](const fgcad_point3& left, const fgcad_point3& right)
 		{
@@ -881,7 +665,7 @@ fgcad_status fgcad_document_build_collector_system(
 		auto previous = document->collectors.find(system_id);
 		std::ostringstream assembly_key_stream;
 		assembly_key_stream << std::setprecision(17)
-			<< "abi=14;builder=runner-sew-2;runner-gas=1;collector-sew-6;collector-gas=5;collector-branch-solver-1;transactional-publish=1;occt=8.0.0;"
+			<< build_identity << "mode=" << system->assembly_mode << ';'
 			<< system->outlet_frame.origin.x << ','
 			<< system->outlet_frame.origin.y << ','
 			<< system->outlet_frame.origin.z << ','
@@ -1047,6 +831,7 @@ fgcad_status fgcad_document_build_collector_system(
 			});
 		bool reuse_collector_wall = all_profiles_are_circular
 			&& previous != document->collectors.end()
+			&& previous->second.geometry_spec.assembly_mode == system->assembly_mode
 			&& previous->second.has_wall_cache
 			&& !previous->second.wall_shape.IsNull()
 			&& !previous->second.branch_gas_shape.IsNull()
@@ -1302,12 +1087,19 @@ fgcad_status fgcad_document_build_collector_system(
 			}
 			auto evaluation_start = std::chrono::steady_clock::now();
 			fgcad_bezier_evaluation evaluation{};
+			double entry_angle = 0;
 			if (compact)
 			{
-				if (inlet_tangent.Dot(outlet_tangent) < 1.0 - 1.0e-7
+				const double inward = -gp_Vec(inlet_tangent).Dot(endpoint_radial);
+				const double forward = inlet_tangent.Dot(outlet_tangent);
+				entry_angle = std::atan2(inward, forward);
+				if (std::abs(entry_angle) < 1.0e-10) entry_angle = 0;
+				if (entry_angle < 0 || entry_angle > 35.0 * std::acos(-1.0) / 180 + 1.0e-9
+					|| std::abs(gp_Vec(inlet_tangent).Dot(gp_Vec(outlet_tangent).Crossed(endpoint_radial))) > 1.0e-7
+					|| system->merge_length - system->outlet_transition_setback < 1.8 * outer_radius * inward
 					|| std::abs(gp_Vec(p0, outlet_origin).Dot(gp_Vec(outlet_tangent))
 						- system->merge_length) > 1.0e-5)
-					throw std::invalid_argument("Compact inlet planes must be parallel and equally spaced from the outlet.");
+					throw std::invalid_argument("Compact inlets must point inward by 0 to 35 degrees and have enough merge length for their tilted rims.");
 				evaluation.exit_frame = system->outlet_frame;
 			}
 			else try
@@ -1355,9 +1147,16 @@ fgcad_status fgcad_document_build_collector_system(
 					|| !(end_radius > system->compact_ring_radius))
 					throw std::invalid_argument("Invalid compact collector blend dimensions.");
 				BRepOffsetAPI_ThruSections branch(true, false, 1.0e-6);
-				branch.CheckCompatibility(true);
+				// For circular inclined sections, align all four seams with the
+				// common binormal. The transported runner seam can have
+				// arbitrary clocking, which otherwise twists the short loft.
+				const bool aligned = entry_angle > 0 && inlet.profile.kind == FGCAD_PROFILE_CIRCULAR;
+				branch.CheckCompatibility(!aligned);
 				branch.SetParType(Approx_IsoParametric);
-				branch.AddWire(BRepTools::OuterWire(section));
+				const gp_Vec axis(outlet_tangent);
+				fgcad_frame entry = inlet.frame;
+				if (aligned) entry.normal = direction(gp_Dir(axis.Crossed(endpoint_radial)));
+				branch.AddWire(BRepTools::OuterWire(aligned ? disk(entry, start_radius) : section));
 				TopoDS_Face last;
 				for (int station = 1; station <= 3; ++station)
 				{
@@ -1367,7 +1166,28 @@ fgcad_status fgcad_document_build_collector_system(
 					double handle = flanged ? -3*t*t*(1-t)*axial.Magnitude() /
 						(system->outlet_transition_setback - system->flange_back) : 0;
 					frame.origin = point(p0.Translated(axial*t + (delta-axial)*blend + endpoint_radial*(center_handle*handle)));
-					last = disk(frame, start_radius + (end_radius-start_radius)*blend + radius_handle*handle);
+					const double radius = start_radius + (end_radius-start_radius)*blend + radius_handle*handle;
+					if (entry_angle > 0)
+					{
+						// Interpolate corresponding rim points, not angle and diameter
+						// independently. The inclined rim then has cubic generators
+						// tangent to the pipe at entry and to the transition at exit.
+						const double weight = start_radius*(1-blend);
+						const double rise = weight*std::sin(entry_angle);
+						const double reach = radius - weight*(1-std::cos(entry_angle));
+						frame.tangent = direction(gp_Dir(axis*reach - endpoint_radial*rise));
+						frame.normal = direction(gp_Dir(axis.Crossed(endpoint_radial)));
+						frame.origin = point(point(frame.origin).Translated(
+							-endpoint_radial * (axial.Magnitude()*std::tan(entry_angle)*t*(1-t)*(1-t))));
+						if (station < 3)
+						{
+							gp_Ax2 axes(point(frame.origin), unit(frame.tangent), unit(frame.normal));
+							gp_Elips ellipse(axes, radius, std::min(radius, std::hypot(rise, reach)));
+							branch.AddWire(BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(ellipse)).Wire());
+							continue;
+						}
+					}
+					last = disk(frame, radius);
 					branch.AddWire(BRepTools::OuterWire(last));
 				}
 				branch.Build();
@@ -1379,11 +1199,14 @@ fgcad_status fgcad_document_build_collector_system(
 					// Extend only into the existing runner for the gas connectivity test.
 					auto lead = BRepPrimAPI_MakePrism(disk(inlet.frame, start_radius * 0.7),
 						-gp_Vec(inlet_tangent)*std::min(interface_overlap, 0.5)).Shape();
-					auto extended = fuse_all({solid, lead}, false, nullptr, 1.0e-6, true);
+					auto extended = fuse_all({solid, lead}, false, 1.0e-6, true);
 					TopExp_Explorer solids(extended, TopAbs_SOLID);
 					if (solid_count(extended) != 1)
 						throw std::runtime_error("Compact gas interface did not join the inlet.");
 					solid = solids.Current();
+					// Only the upstream lead projects into the runner. Retain the
+					// actual solid used for the union for the overlap proof.
+					collector_branch_gas_interfaces[index] = lead;
 				}
 				return collector_sweep_volume{ solid, section, last };
 			};
@@ -1398,7 +1221,8 @@ fgcad_status fgcad_document_build_collector_system(
 				metrics.sweep_count += 2;
 			TopoDS_Shape branch_outer = branch_outer_sweep.solid;
 			TopoDS_Shape branch_inner = branch_inner_sweep.solid;
-			collector_branch_gas_interfaces[index] = branch_inner;
+			if (collector_branch_gas_interfaces[index].IsNull())
+				collector_branch_gas_interfaces[index] = branch_inner;
 			opening_source_faces.push_back(branch_outer_sweep.first);
 			opening_source_faces.push_back(branch_inner_sweep.first);
 			opening_source_faces.push_back(branch_outer_sweep.last);
@@ -1457,1077 +1281,22 @@ fgcad_status fgcad_document_build_collector_system(
 				inlets[index].profile.wall_thickness);
 		}
 
-		auto legacy_material_boundary_assembly = [&]() -> TopoDS_Shape
-		{
-		collector_wall_components = wall_volumes;
-		NCollection_List<TopoDS_Shape> cell_arguments;
-		for (const TopoDS_Shape& outer : outer_volumes)
-		{
-			cell_arguments.Append(outer);
-		}
-		for (const TopoDS_Shape& inner : inner_volumes)
-		{
-			cell_arguments.Append(inner);
-		}
-		auto merge_start_time = std::chrono::steady_clock::now();
-		BOPAlgo_CellsBuilder cells;
-		cells.SetArguments(cell_arguments);
-		cells.SetNonDestructive(true);
-		cells.SetRunParallel(true);
-		double cell_fuzzy_tolerance = std::max(
-			Precision::Confusion() * 10.0,
-			minimum_wall_thickness * 1.0e-4);
-		cells.SetFuzzyValue(cell_fuzzy_tolerance);
-		cells.Perform();
-		if (cells.HasErrors())
-		{
-			std::ostringstream errors;
-			cells.DumpErrors(errors);
-			throw std::runtime_error(
-				"The collector N-to-one general fuse failed while partitioning wall cells: "
-					+ errors.str());
-		}
-		std::vector<TopoDS_Face> opening_result_faces;
-		auto add_opening_result_face = [&](const TopoDS_Shape& shape)
-		{
-			if (shape.ShapeType() != TopAbs_FACE)
-			{
-				return;
-			}
-			TopoDS_Face face = TopoDS::Face(shape);
-			if (std::none_of(
-				opening_result_faces.begin(),
-				opening_result_faces.end(),
-				[&](const TopoDS_Face& existing)
-				{
-					return existing.IsSame(face);
-				}))
-			{
-				opening_result_faces.push_back(face);
-			}
-		};
-		for (const TopoDS_Face& source : opening_source_faces)
-		{
-			add_opening_result_face(source);
-			for (const TopoDS_Shape& modified : cells.Modified(source))
-			{
-				add_opening_result_face(modified);
-			}
-			for (const TopoDS_Shape& generated : cells.Generated(source))
-			{
-				add_opening_result_face(generated);
-			}
-		}
-		struct wall_face_occurrence
-		{
-			TopoDS_Face face;
-			size_t forward_count{};
-			size_t reversed_count{};
-		};
-		auto union_boundary_faces = [&](const std::vector<TopoDS_Shape>& volumes,
-			const char* description,
-			int material)
-		{
-			BOPAlgo_PPaveFiller shared_filler = cells.PPaveFiller();
-			if (!shared_filler)
-			{
-				throw std::runtime_error(
-					"The collector general fuse did not retain reusable intersection data.");
-			}
-			BOPAlgo_CellsBuilder material_cells;
-			material_cells.SetArguments(cell_arguments);
-			material_cells.SetNonDestructive(true);
-			material_cells.SetRunParallel(true);
-			material_cells.SetFuzzyValue(cell_fuzzy_tolerance);
-			material_cells.PerformWithFiller(*shared_filler);
-			if (material_cells.HasErrors())
-			{
-				std::ostringstream errors;
-				material_cells.DumpErrors(errors);
-				throw std::runtime_error(
-					std::string(description) + " could not reuse the general-fuse partition: "
-						+ errors.str());
-			}
-			if (volumes.size() >= 63)
-			{
-				throw std::invalid_argument(
-					std::string(description) + " has too many exact membership combinations.");
-			}
-			material_cells.RemoveAllFromResult();
-			const uint64_t membership_count = uint64_t{ 1 } << volumes.size();
-			for (uint64_t membership = 1; membership < membership_count; ++membership)
-			{
-				NCollection_List<TopoDS_Shape> take;
-				NCollection_List<TopoDS_Shape> avoid;
-				for (size_t index = 0; index < volumes.size(); ++index)
-				{
-					if ((membership & (uint64_t{ 1 } << index)) != 0)
-					{
-						take.Append(volumes[index]);
-					}
-					else
-					{
-						avoid.Append(volumes[index]);
-					}
-				}
-				material_cells.AddToResult(take, avoid, material, false);
-			}
-			material_cells.RemoveInternalBoundaries();
-			if (material_cells.HasErrors())
-			{
-				std::ostringstream errors;
-				material_cells.DumpErrors(errors);
-				throw std::runtime_error(
-					std::string(description) + " could not remove internal boundaries: "
-						+ errors.str());
-			}
-			std::vector<wall_face_occurrence> occurrences;
-			for (TopExp_Explorer solid_explorer(material_cells.Shape(), TopAbs_SOLID);
-				solid_explorer.More();
-				solid_explorer.Next())
-			{
-				for (TopExp_Explorer face_explorer(
-					solid_explorer.Current(),
-					TopAbs_FACE);
-					face_explorer.More();
-					face_explorer.Next())
-				{
-					TopoDS_Face face = TopoDS::Face(face_explorer.Current());
-					auto occurrence = std::find_if(
-						occurrences.begin(),
-						occurrences.end(),
-						[&](const wall_face_occurrence& candidate)
-						{
-							return candidate.face.IsSame(face);
-						});
-					if (occurrence == occurrences.end())
-					{
-						occurrences.push_back({
-							face,
-							face.Orientation() == TopAbs_FORWARD ? 1u : 0u,
-							face.Orientation() == TopAbs_REVERSED ? 1u : 0u });
-					}
-					else if (face.Orientation() == TopAbs_FORWARD)
-					{
-						++occurrence->forward_count;
-					}
-					else if (face.Orientation() == TopAbs_REVERSED)
-					{
-						++occurrence->reversed_count;
-					}
-				}
-			}
-			std::vector<TopoDS_Face> boundary;
-			for (const wall_face_occurrence& occurrence : occurrences)
-			{
-				if (occurrence.forward_count != occurrence.reversed_count)
-				{
-					TopoDS_Face face = occurrence.face;
-					face.Orientation(
-						occurrence.forward_count > occurrence.reversed_count
-							? TopAbs_FORWARD
-							: TopAbs_REVERSED);
-					boundary.push_back(face);
-				}
-			}
-			append_native_log(
-				"collector",
-				std::string(description) + " boundary extracted: faces="
-					+ std::to_string(boundary.size()) + ".");
-			return boundary;
-		};
-		std::vector<TopoDS_Face> outer_boundary = union_boundary_faces(
-			outer_volumes,
-			"Outer material union",
-			1);
-		std::vector<TopoDS_Face> inner_boundary = union_boundary_faces(
-			inner_volumes,
-			"Inner gas union",
-			2);
-		double wall_boundary_tolerance = std::max(
-			cell_fuzzy_tolerance,
-			system->outlet_profile.wall_thickness * 0.05);
-		auto wall_sew_start = std::chrono::steady_clock::now();
-		BRepBuilderAPI_Sewing wall_sewing(
-			wall_boundary_tolerance,
-			true,
-			true,
-			true,
-			false);
-		auto is_opening_plane_cap = [&](const TopoDS_Face& face)
-		{
-			if (std::any_of(
-				opening_result_faces.begin(),
-				opening_result_faces.end(),
-				[&](const TopoDS_Face& opening)
-				{
-					return opening.IsSame(face);
-				}))
-			{
-				return true;
-			}
-			BRepAdaptor_Surface surface(face, true);
-			if (surface.GetType() != GeomAbs_Plane)
-			{
-				return false;
-			}
-			gp_Pln plane = surface.Plane();
-			GProp_GProps properties;
-			BRepGProp::SurfaceProperties(face, properties);
-			gp_Pnt center = properties.CentreOfMass();
-			for (size_t inlet_index = 0; inlet_index < inlet_count; ++inlet_index)
-			{
-				const fgcad_collector_inlet& inlet = inlets[inlet_index];
-				double outer_radius = radii(inlet.profile).first;
-				gp_Pnt origin = point(inlet.frame.origin);
-				gp_Dir tangent = unit(inlet.frame.tangent);
-				if (std::abs(plane.Axis().Direction().Dot(tangent)) < 1.0 - 1.0e-8
-					|| plane.Distance(origin) > wall_boundary_tolerance)
-				{
-					continue;
-				}
-				gp_Vec offset(origin, center);
-				double axial = offset.Dot(gp_Vec(tangent));
-				double radial = (offset - gp_Vec(tangent) * axial).Magnitude();
-				if (radial <= outer_radius * 1.05)
-				{
-					return true;
-				}
-			}
-			double outlet_outer_radius = radii(system->outlet_profile).first;
-			gp_Pnt outlet_point = point(system->outlet_frame.origin);
-			gp_Dir outlet_direction = unit(system->outlet_frame.tangent);
-			if (std::abs(plane.Axis().Direction().Dot(outlet_direction)) >= 1.0 - 1.0e-8
-				&& plane.Distance(outlet_point) <= wall_boundary_tolerance)
-			{
-				gp_Vec offset(outlet_point, center);
-				double axial = offset.Dot(gp_Vec(outlet_direction));
-				double radial = (
-					offset - gp_Vec(outlet_direction) * axial).Magnitude();
-				if (radial <= outlet_outer_radius * 1.05)
-				{
-					return true;
-				}
-			}
-			return false;
-		};
-		size_t external_face_count = 0;
-		for (const TopoDS_Face& face : outer_boundary)
-		{
-			if (is_opening_plane_cap(face))
-			{
-				continue;
-			}
-			wall_sewing.Add(face);
-			++external_face_count;
-		}
-		for (const TopoDS_Face& face : inner_boundary)
-		{
-			if (is_opening_plane_cap(face))
-			{
-				continue;
-			}
-			wall_sewing.Add(face.Reversed());
-			++external_face_count;
-		}
-		for (const TopoDS_Face& inlet_cap : exact_inlet_caps)
-		{
-			wall_sewing.Add(inlet_cap);
-			++external_face_count;
-		}
-		auto outlet_radii = radii(system->outlet_profile);
-		TopoDS_Face outlet_cap = annular_face({
-			disk(system->outlet_frame, outlet_radii.first),
-			disk(system->outlet_frame, outlet_radii.second) });
-		wall_sewing.Add(outlet_cap);
-		++external_face_count;
-		wall_sewing.Perform();
-		metrics.sewing_microseconds += static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now() - wall_sew_start).count());
-		++metrics.sew_count;
-		if (external_face_count == 0
-			|| wall_sewing.NbFreeEdges() != 0
-			|| wall_sewing.NbMultipleEdges() != 0)
-		{
-			std::ostringstream edge_diagnostics;
-			for (int index = 1; index <= wall_sewing.NbFreeEdges(); ++index)
-			{
-				GProp_GProps properties;
-				BRepGProp::LinearProperties(wall_sewing.FreeEdge(index), properties);
-				const gp_Pnt& center = properties.CentreOfMass();
-				edge_diagnostics << " [" << index
-					<< ":length=" << properties.Mass()
-					<< ";center=" << center.X() << '/' << center.Y() << '/'
-					<< center.Z() << ']';
-			}
-			append_native_log(
-				"collector",
-				"Unsewn collector boundary edges:" + edge_diagnostics.str());
-			throw std::runtime_error(
-				"The selected N-to-one wall cells could not be sewn into manifold boundaries; faces="
-					+ std::to_string(external_face_count)
-					+ "; freeEdges=" + std::to_string(wall_sewing.NbFreeEdges())
-					+ "; multipleEdges=" + std::to_string(wall_sewing.NbMultipleEdges()) + ".");
-		}
-		BRepBuilderAPI_MakeSolid wall_solid_builder;
-		size_t wall_shell_count = 0;
-		for (TopExp_Explorer shell_explorer(
-			wall_sewing.SewedShape(),
-			TopAbs_SHELL);
-			shell_explorer.More();
-			shell_explorer.Next())
-		{
-			TopoDS_Shell shell = TopoDS::Shell(shell_explorer.Current());
-			if (!BRep_Tool::IsClosed(shell))
-			{
-				// The sewing report above is authoritative for free and
-				// multiply-connected edges.  OCCT does not always propagate the
-				// Closed metadata bit to shells assembled from CellsBuilder faces.
-				shell.Closed(true);
-			}
-			wall_solid_builder.Add(shell);
-			++wall_shell_count;
-		}
-		if (wall_shell_count == 0)
-		{
-			throw std::runtime_error(
-				"The selected N-to-one wall produced no closed shell.");
-		}
-		TopoDS_Solid wall_result = wall_solid_builder.Solid();
-		if (!BRepLib::OrientClosedSolid(wall_result))
-		{
-			throw std::runtime_error(
-				"The selected N-to-one wall could not be oriented as one finite solid.");
-		}
-		metrics.merge_microseconds += static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now() - merge_start_time).count());
-		++metrics.merge_boolean_count;
-		return TopoDS_Shape(wall_result);
-		};
 		collector_wall_components = wall_volumes;
 		double cell_fuzzy_tolerance = std::max(
 			Precision::Confusion() * 10.0,
 			minimum_wall_thickness * 1.0e-4);
 		auto merge_start_time = std::chrono::steady_clock::now();
 		TopoDS_Shape cell_result;
-		#if 0
-		{
-			NCollection_List<TopoDS_Shape> outer_arguments;
-			for (const TopoDS_Shape& outer : outer_volumes)
-			{
-				outer_arguments.Append(outer);
-			}
-			BOPAlgo_CellsBuilder outer_cells;
-			outer_cells.SetArguments(outer_arguments);
-			outer_cells.SetNonDestructive(true);
-			outer_cells.SetRunParallel(true);
-			outer_cells.SetFuzzyValue(cell_fuzzy_tolerance);
-			outer_cells.Perform();
-			if (outer_cells.HasErrors())
-			{
-				std::ostringstream errors;
-				outer_cells.DumpErrors(errors);
-				throw std::runtime_error(
-					"The collector outer N-to-one partition failed: " + errors.str());
-			}
-			outer_cells.AddAllToResult(1, false);
-			outer_cells.RemoveInternalBoundaries();
-			if (outer_cells.HasErrors())
-			{
-				std::ostringstream errors;
-				outer_cells.DumpErrors(errors);
-				throw std::runtime_error(
-					"The collector outer N-to-one union failed: " + errors.str());
-			}
-			TopoDS_Shape outer_union_cells = outer_cells.Shape();
-			if (false)
-			{
-			auto inside_any_outer = [&](const gp_Pnt& sample)
-			{
-				return std::any_of(
-					outer_volumes.begin(),
-					outer_volumes.end(),
-					[&](const TopoDS_Shape& outer)
-					{
-						BRepClass3d_SolidClassifier classifier(
-							outer,
-							sample,
-							cell_fuzzy_tolerance);
-						return classifier.State() == TopAbs_IN;
-					});
-			};
-			BRep_Builder selected_outer_builder;
-			TopoDS_Compound selected_outer_cells;
-			selected_outer_builder.MakeCompound(selected_outer_cells);
-			size_t selected_outer_cell_count = 0;
-			for (TopExp_Explorer cell_explorer(
-				outer_cells.GetAllParts(),
-				TopAbs_SOLID);
-				cell_explorer.More();
-				cell_explorer.Next())
-			{
-				TopoDS_Solid cell = TopoDS::Solid(cell_explorer.Current());
-				BRepLib::OrientClosedSolid(cell);
-				GProp_GProps properties;
-				BRepGProp::VolumeProperties(cell, properties);
-				bool select = inside_any_outer(properties.CentreOfMass());
-				for (TopExp_Explorer face_explorer(cell, TopAbs_FACE);
-					!select && face_explorer.More();
-					face_explorer.Next())
-				{
-					TopoDS_Face face = TopoDS::Face(face_explorer.Current());
-					gp_Pnt surface_point;
-					double u = 0;
-					double v = 0;
-					double parameter = 0.5;
-					gp_Vec derivative_u;
-					gp_Vec derivative_v;
-					if (!BRepClass3d_SolidExplorer::FindAPointInTheFace(
-						face,
-						surface_point,
-						u,
-						v,
-						parameter,
-						derivative_u,
-						derivative_v))
-					{
-						continue;
-					}
-					gp_Vec normal = derivative_u.Crossed(derivative_v);
-					if (normal.SquareMagnitude() <= Precision::SquareConfusion())
-					{
-						continue;
-					}
-					normal.Normalize();
-					if (face.Orientation() == TopAbs_REVERSED)
-					{
-						normal.Reverse();
-					}
-					gp_Pnt inward = surface_point.Translated(
-						-normal * std::max(0.001, cell_fuzzy_tolerance * 2.0));
-					select = inside_any_outer(inward);
-				}
-				if (select)
-				{
-					selected_outer_builder.Add(selected_outer_cells, cell);
-					++selected_outer_cell_count;
-				}
-			}
-			append_native_log(
-				"collector",
-				"Selected outer general-fuse cells: "
-					+ std::to_string(selected_outer_cell_count) + ".");
-			if (selected_outer_cell_count == 0)
-			{
-				throw std::runtime_error(
-					"The collector outer partition contained no classified outer cells.");
-			}
-			outer_union_cells = selected_outer_cells;
-			}
-			struct outer_boundary_face_occurrence
-			{
-				TopoDS_Face face;
-				size_t forward_count{};
-				size_t reversed_count{};
-			};
-			std::vector<outer_boundary_face_occurrence> outer_face_occurrences;
-			for (TopExp_Explorer solid_explorer(outer_union_cells, TopAbs_SOLID);
-				solid_explorer.More();
-				solid_explorer.Next())
-			{
-				TopoDS_Solid cell = TopoDS::Solid(solid_explorer.Current());
-				BRepLib::OrientClosedSolid(cell);
-				for (TopExp_Explorer face_explorer(cell, TopAbs_FACE);
-					face_explorer.More();
-					face_explorer.Next())
-				{
-					TopoDS_Face face = TopoDS::Face(face_explorer.Current());
-					auto occurrence = std::find_if(
-						outer_face_occurrences.begin(),
-						outer_face_occurrences.end(),
-						[&](const outer_boundary_face_occurrence& candidate)
-						{
-							return candidate.face.IsSame(face);
-						});
-					if (occurrence == outer_face_occurrences.end())
-					{
-						outer_face_occurrences.push_back({
-							face,
-							face.Orientation() == TopAbs_FORWARD ? 1u : 0u,
-							face.Orientation() == TopAbs_REVERSED ? 1u : 0u });
-					}
-					else if (face.Orientation() == TopAbs_FORWARD)
-					{
-						++occurrence->forward_count;
-					}
-					else if (face.Orientation() == TopAbs_REVERSED)
-					{
-						++occurrence->reversed_count;
-					}
-				}
-			}
-			BRepBuilderAPI_Sewing outer_boundary_sewing(
-				std::max(
-					cell_fuzzy_tolerance,
-					system->outlet_profile.wall_thickness * 0.05),
-				true,
-				true,
-				false,
-				false);
-			size_t outer_boundary_face_count = 0;
-			for (const outer_boundary_face_occurrence& occurrence : outer_face_occurrences)
-			{
-				if (occurrence.forward_count == occurrence.reversed_count)
-				{
-					continue;
-				}
-				TopoDS_Face face = occurrence.face;
-				face.Orientation(
-					occurrence.forward_count > occurrence.reversed_count
-						? TopAbs_FORWARD
-						: TopAbs_REVERSED);
-				outer_boundary_sewing.Add(face);
-				++outer_boundary_face_count;
-			}
-			auto outer_sew_start = std::chrono::steady_clock::now();
-			outer_boundary_sewing.Perform();
-			metrics.sewing_microseconds += static_cast<uint64_t>(
-				std::chrono::duration_cast<std::chrono::microseconds>(
-					std::chrono::steady_clock::now() - outer_sew_start).count());
-			++metrics.sew_count;
-			if (outer_boundary_face_count == 0
-				|| outer_boundary_sewing.NbFreeEdges() != 0
-				|| outer_boundary_sewing.NbMultipleEdges() != 0)
-			{
-				throw std::runtime_error(
-					"The collector outer union cells did not retain one manifold boundary; faces="
-						+ std::to_string(outer_boundary_face_count)
-						+ "; freeEdges="
-						+ std::to_string(outer_boundary_sewing.NbFreeEdges())
-						+ "; multipleEdges="
-						+ std::to_string(outer_boundary_sewing.NbMultipleEdges()) + ".");
-			}
-			BRepBuilderAPI_MakeSolid outer_solid_builder;
-			size_t outer_shell_count = 0;
-			TopoDS_Shell selected_outer_shell;
-			double selected_outer_shell_area = 0;
-			double selected_outer_shell_extent = 0;
-			size_t selected_outer_shell_openings = 0;
-			auto shell_face_matches_opening = [&](const TopoDS_Face& face,
-				const fgcad_frame& frame,
-				double radius)
-			{
-				BRepAdaptor_Surface surface(face, true);
-				if (surface.GetType() != GeomAbs_Plane)
-				{
-					return false;
-				}
-				gp_Pln plane = surface.Plane();
-				gp_Dir tangent = unit(frame.tangent);
-				if (std::abs(plane.Axis().Direction().Dot(tangent)) < 1.0 - 1.0e-8
-					|| plane.Distance(point(frame.origin)) > std::max(0.1, cell_fuzzy_tolerance * 10.0))
-				{
-					return false;
-				}
-				GProp_GProps properties;
-				BRepGProp::SurfaceProperties(face, properties);
-				gp_Vec offset(point(frame.origin), properties.CentreOfMass());
-				double axial = offset.Dot(gp_Vec(tangent));
-				double radial = (
-					offset - gp_Vec(tangent) * axial).Magnitude();
-				return radial <= radius * 1.1;
-			};
-			for (TopExp_Explorer shell_explorer(
-				outer_boundary_sewing.SewedShape(),
-				TopAbs_SHELL);
-				shell_explorer.More();
-				shell_explorer.Next())
-			{
-				TopoDS_Shell shell = TopoDS::Shell(shell_explorer.Current());
-				if (!BRep_Tool::IsClosed(shell))
-				{
-					shell.Closed(true);
-				}
-				GProp_GProps shell_properties;
-				BRepGProp::SurfaceProperties(shell, shell_properties);
-				double shell_area = std::abs(shell_properties.Mass());
-				Bnd_Box shell_bounds;
-				BRepBndLib::Add(shell, shell_bounds);
-				double shell_extent = 0;
-				if (!shell_bounds.IsVoid())
-				{
-					double min_x = 0;
-					double min_y = 0;
-					double min_z = 0;
-					double max_x = 0;
-					double max_y = 0;
-					double max_z = 0;
-					shell_bounds.Get(min_x, min_y, min_z, max_x, max_y, max_z);
-					shell_extent = std::max(0.0, max_x - min_x)
-						* std::max(0.0, max_y - min_y)
-						* std::max(0.0, max_z - min_z);
-				}
-				size_t shell_opening_count = 0;
-				for (TopExp_Explorer face_explorer(shell, TopAbs_FACE);
-					face_explorer.More();
-					face_explorer.Next())
-				{
-					TopoDS_Face face = TopoDS::Face(face_explorer.Current());
-					bool matches = false;
-					for (size_t inlet_index = 0;
-						inlet_index < inlet_count && !matches;
-						++inlet_index)
-					{
-						matches = shell_face_matches_opening(
-							face,
-							inlets[inlet_index].frame,
-							radii(inlets[inlet_index].profile).first);
-					}
-					if (!matches)
-					{
-						matches = shell_face_matches_opening(
-							face,
-							system->outlet_frame,
-							radii(system->outlet_profile).first);
-					}
-					shell_opening_count += matches ? 1u : 0u;
-				}
-				append_native_log(
-					"collector",
-					"Outer union shell candidate: openings="
-						+ std::to_string(shell_opening_count)
-						+ "; area=" + std::to_string(shell_area)
-						+ "; extent=" + std::to_string(shell_extent) + ".");
-				if (selected_outer_shell.IsNull()
-					|| shell_opening_count > selected_outer_shell_openings
-					|| (shell_opening_count == selected_outer_shell_openings
-						&& shell_extent > selected_outer_shell_extent)
-					|| (shell_opening_count == selected_outer_shell_openings
-						&& shell_extent == selected_outer_shell_extent
-						&& shell_area > selected_outer_shell_area))
-				{
-					selected_outer_shell = shell;
-					selected_outer_shell_area = shell_area;
-					selected_outer_shell_extent = shell_extent;
-					selected_outer_shell_openings = shell_opening_count;
-				}
-				++outer_shell_count;
-			}
-			if (selected_outer_shell.IsNull())
-			{
-				throw std::runtime_error(
-					"The collector outer union produced no enclosing shell.");
-			}
-			outer_solid_builder.Add(selected_outer_shell);
-			append_native_log(
-				"collector",
-				"Outer union boundary selected its enclosing shell: shells="
-					+ std::to_string(outer_shell_count)
-					+ "; selectedArea="
-					+ std::to_string(selected_outer_shell_area)
-					+ "; selectedExtent="
-					+ std::to_string(selected_outer_shell_extent)
-					+ "; selectedOpenings="
-					+ std::to_string(selected_outer_shell_openings) + ".");
-			TopoDS_Solid outer_union = outer_solid_builder.Solid();
-			if (!BRepLib::OrientClosedSolid(outer_union))
-			{
-				throw std::runtime_error(
-					"The collector outer union could not be oriented as a finite solid.");
-			}
-			NCollection_List<TopoDS_Shape> opening_faces;
-			auto matches_opening = [&](const TopoDS_Face& face,
-				const fgcad_frame& frame,
-				double radius)
-			{
-				return shell_face_matches_opening(face, frame, radius);
-			};
-			for (TopExp_Explorer face_explorer(outer_union, TopAbs_FACE);
-				face_explorer.More();
-				face_explorer.Next())
-			{
-				TopoDS_Face face = TopoDS::Face(face_explorer.Current());
-				bool remove = false;
-				for (size_t inlet_index = 0;
-					inlet_index < inlet_count && !remove;
-					++inlet_index)
-				{
-					remove = matches_opening(
-						face,
-						inlets[inlet_index].frame,
-						radii(inlets[inlet_index].profile).first);
-				}
-				if (!remove)
-				{
-					remove = matches_opening(
-						face,
-						system->outlet_frame,
-						radii(system->outlet_profile).first);
-				}
-				if (remove)
-				{
-					opening_faces.Append(face);
-				}
-			}
-			if (opening_faces.Size() != static_cast<int>(inlet_count + 1))
-			{
-				throw std::runtime_error(
-					"The collector outer merge retained "
-						+ std::to_string(opening_faces.Size())
-						+ " opening caps; expected "
-						+ std::to_string(inlet_count + 1) + ".");
-			}
-			BRepOffsetAPI_MakeThickSolid thick_wall;
-			thick_wall.MakeThickSolidByJoin(
-				outer_union,
-				opening_faces,
-				-system->outlet_profile.wall_thickness,
-				std::max(Precision::Confusion() * 10.0, cell_fuzzy_tolerance),
-				BRepOffset_Skin,
-				false,
-				false,
-				GeomAbs_Intersection,
-				true);
-			if (!thick_wall.IsDone() || thick_wall.Shape().IsNull())
-			{
-				throw std::runtime_error(
-					"The connected collector outer merge could not be hollowed inward.");
-			}
-			cell_result = thick_wall.Shape();
-		}
-		if (false)
-		{
-		NCollection_List<TopoDS_Shape> merge_arguments;
-		for (const TopoDS_Shape& outer : outer_volumes)
-		{
-			merge_arguments.Append(outer);
-		}
-		for (const TopoDS_Shape& inner : inner_volumes)
-		{
-			merge_arguments.Append(inner);
-		}
-		BOPAlgo_CellsBuilder wall_cells;
-		wall_cells.SetArguments(merge_arguments);
-		wall_cells.SetNonDestructive(true);
-		wall_cells.SetRunParallel(true);
-		wall_cells.SetFuzzyValue(cell_fuzzy_tolerance);
-		wall_cells.Perform();
-		if (wall_cells.HasErrors())
-		{
-			std::ostringstream errors;
-			wall_cells.DumpErrors(errors);
-			throw std::runtime_error(
-				"The collector N-to-one general fuse failed while partitioning wall cells: "
-					+ errors.str());
-		}
-		auto classifies_inside = [&](const TopoDS_Shape& solid, const gp_Pnt& sample)
-		{
-			BRepClass3d_SolidClassifier classifier(solid, sample, cell_fuzzy_tolerance);
-			return classifier.State() == TopAbs_IN;
-		};
-		auto is_wall_sample = [&](const gp_Pnt& sample)
-		{
-			bool inside_outer = std::any_of(
-				outer_volumes.begin(),
-				outer_volumes.end(),
-				[&](const TopoDS_Shape& outer)
-				{
-					return classifies_inside(outer, sample);
-				});
-			if (!inside_outer)
-			{
-				return false;
-			}
-			return std::none_of(
-				inner_volumes.begin(),
-				inner_volumes.end(),
-				[&](const TopoDS_Shape& inner)
-				{
-					return classifies_inside(inner, sample);
-				});
-		};
-			auto find_cell_interior_point = [&](const TopoDS_Solid& source, gp_Pnt& sample)
-		{
-			TopoDS_Solid cell = source;
-			BRepLib::OrientClosedSolid(cell);
-			gp_Pnt oriented_face_fallback;
-			bool has_oriented_face_fallback = false;
-			gp_Pnt classified_interior_fallback;
-			bool has_classified_interior_fallback = false;
-			GProp_GProps properties;
-			BRepGProp::VolumeProperties(cell, properties);
-			sample = properties.CentreOfMass();
-			if (classifies_inside(cell, sample))
-			{
-				classified_interior_fallback = sample;
-				has_classified_interior_fallback = true;
-			}
-			Bnd_Box bounds;
-			BRepBndLib::Add(cell, bounds);
-			double local_scale = 1.0;
-			if (!bounds.IsVoid())
-			{
-				double min_x = 0;
-				double min_y = 0;
-				double min_z = 0;
-				double max_x = 0;
-				double max_y = 0;
-				double max_z = 0;
-				bounds.Get(min_x, min_y, min_z, max_x, max_y, max_z);
-				local_scale = std::max(
-					1.0,
-					gp_Vec(
-						gp_Pnt(min_x, min_y, min_z),
-						gp_Pnt(max_x, max_y, max_z)).Magnitude());
-			}
-			for (TopExp_Explorer face_explorer(cell, TopAbs_FACE);
-				face_explorer.More();
-				face_explorer.Next())
-			{
-				TopoDS_Face face = TopoDS::Face(face_explorer.Current());
-				gp_Pnt surface_point;
-				double u = 0;
-				double v = 0;
-				double parameter = 0.5;
-				gp_Vec derivative_u;
-				gp_Vec derivative_v;
-				if (!BRepClass3d_SolidExplorer::FindAPointInTheFace(
-					face,
-					surface_point,
-					u,
-					v,
-					parameter,
-					derivative_u,
-					derivative_v))
-				{
-					continue;
-				}
-				gp_Vec normal = derivative_u.Crossed(derivative_v);
-				if (normal.SquareMagnitude() <= Precision::SquareConfusion())
-				{
-					continue;
-				}
-				normal.Normalize();
-				if (face.Orientation() == TopAbs_REVERSED)
-				{
-					normal.Reverse();
-				}
-				for (double fraction : { 1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3, 1.0e-2 })
-				{
-					double distance = std::max(
-						cell_fuzzy_tolerance * 2.0,
-						local_scale * fraction);
-					gp_Pnt inward_candidate = surface_point.Translated(
-						-normal * distance);
-					if (is_wall_sample(inward_candidate))
-					{
-						sample = inward_candidate;
-						return true;
-					}
-					if (!has_oriented_face_fallback)
-					{
-						oriented_face_fallback = inward_candidate;
-						has_oriented_face_fallback = true;
-					}
-					for (double sign : { -1.0, 1.0 })
-					{
-						gp_Pnt candidate = surface_point.Translated(normal * (sign * distance));
-						if (classifies_inside(cell, candidate))
-						{
-							if (!has_classified_interior_fallback)
-							{
-								classified_interior_fallback = candidate;
-								has_classified_interior_fallback = true;
-							}
-						}
-					}
-				}
-			}
-			if (has_classified_interior_fallback)
-			{
-				sample = classified_interior_fallback;
-				return true;
-			}
-			if (has_oriented_face_fallback)
-			{
-				sample = oriented_face_fallback;
-				return true;
-			}
-			return std::isfinite(sample.X())
-				&& std::isfinite(sample.Y())
-				&& std::isfinite(sample.Z());
-		};
-		std::vector<TopoDS_Solid> selected_cells;
-		size_t unclassified_cell_count = 0;
-		for (TopExp_Explorer cell_explorer(wall_cells.GetAllParts(), TopAbs_SOLID);
-			cell_explorer.More();
-			cell_explorer.Next())
-		{
-			TopoDS_Solid cell = TopoDS::Solid(cell_explorer.Current());
-			gp_Pnt sample;
-			if (!find_cell_interior_point(cell, sample))
-			{
-				++unclassified_cell_count;
-				continue;
-			}
-			if (is_wall_sample(sample))
-			{
-				BRepLib::OrientClosedSolid(cell);
-				selected_cells.push_back(cell);
-			}
-		}
-		append_native_log(
-			"collector",
-			"Classified general-fuse wall cells: selected="
-				+ std::to_string(selected_cells.size())
-				+ "; ignoredDegenerate="
-				+ std::to_string(unclassified_cell_count) + ".");
-		if (selected_cells.empty())
-		{
-			throw std::runtime_error(
-				"The collector wall partition did not contain any classified wall cells.");
-		}
-		struct boundary_face_occurrence
-		{
-			TopoDS_Face face;
-			size_t forward_count{};
-			size_t reversed_count{};
-		};
-		std::vector<boundary_face_occurrence> face_occurrences;
-		for (const TopoDS_Solid& cell : selected_cells)
-		{
-			for (TopExp_Explorer face_explorer(cell, TopAbs_FACE);
-				face_explorer.More();
-				face_explorer.Next())
-			{
-				TopoDS_Face face = TopoDS::Face(face_explorer.Current());
-				auto occurrence = std::find_if(
-					face_occurrences.begin(),
-					face_occurrences.end(),
-					[&](const boundary_face_occurrence& candidate)
-					{
-						return candidate.face.IsSame(face);
-					});
-				if (occurrence == face_occurrences.end())
-				{
-					face_occurrences.push_back({
-						face,
-						face.Orientation() == TopAbs_FORWARD ? 1u : 0u,
-						face.Orientation() == TopAbs_REVERSED ? 1u : 0u });
-				}
-				else if (face.Orientation() == TopAbs_FORWARD)
-				{
-					++occurrence->forward_count;
-				}
-				else if (face.Orientation() == TopAbs_REVERSED)
-				{
-					++occurrence->reversed_count;
-				}
-			}
-		}
-		double wall_boundary_tolerance = std::max(
-			cell_fuzzy_tolerance,
-			system->outlet_profile.wall_thickness * 0.05);
-		BRepBuilderAPI_Sewing wall_boundary_sewing(
-			wall_boundary_tolerance,
-			true,
-			true,
-			false,
-			false);
-		size_t boundary_face_count = 0;
-		for (const boundary_face_occurrence& occurrence : face_occurrences)
-		{
-			if (occurrence.forward_count == occurrence.reversed_count)
-			{
-				continue;
-			}
-			TopoDS_Face face = occurrence.face;
-			face.Orientation(
-				occurrence.forward_count > occurrence.reversed_count
-					? TopAbs_FORWARD
-					: TopAbs_REVERSED);
-			wall_boundary_sewing.Add(face);
-			++boundary_face_count;
-		}
-		auto boundary_sew_start = std::chrono::steady_clock::now();
-		wall_boundary_sewing.Perform();
-		metrics.sewing_microseconds += static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now() - boundary_sew_start).count());
-		++metrics.sew_count;
-		if (boundary_face_count == 0
-			|| wall_boundary_sewing.NbFreeEdges() != 0
-			|| wall_boundary_sewing.NbMultipleEdges() != 0)
-		{
-			std::ostringstream edge_diagnostics;
-			for (int index = 1; index <= wall_boundary_sewing.NbFreeEdges(); ++index)
-			{
-				GProp_GProps properties;
-				BRepGProp::LinearProperties(
-					wall_boundary_sewing.FreeEdge(index),
-					properties);
-				const gp_Pnt& center = properties.CentreOfMass();
-				edge_diagnostics << " [" << index
-					<< ":length=" << properties.Mass()
-					<< ";center=" << center.X() << '/' << center.Y() << '/'
-					<< center.Z() << ']';
-			}
-			append_native_log(
-				"collector",
-				"Unsewn classified wall edges:" + edge_diagnostics.str());
-			throw std::runtime_error(
-				"The classified collector wall cells did not retain one manifold boundary; cells="
-					+ std::to_string(selected_cells.size())
-					+ "; faces=" + std::to_string(boundary_face_count)
-					+ "; freeEdges="
-					+ std::to_string(wall_boundary_sewing.NbFreeEdges())
-					+ "; multipleEdges="
-					+ std::to_string(wall_boundary_sewing.NbMultipleEdges()) + ".");
-		}
-		BRepBuilderAPI_MakeSolid classified_wall_builder;
-		size_t classified_shell_count = 0;
-		for (TopExp_Explorer shell_explorer(
-			wall_boundary_sewing.SewedShape(),
-			TopAbs_SHELL);
-			shell_explorer.More();
-			shell_explorer.Next())
-		{
-			TopoDS_Shell shell = TopoDS::Shell(shell_explorer.Current());
-			if (!BRep_Tool::IsClosed(shell))
-			{
-				shell.Closed(true);
-			}
-			classified_wall_builder.Add(shell);
-			++classified_shell_count;
-		}
-		if (classified_shell_count != 1)
-		{
-			throw std::runtime_error(
-				"The classified collector wall produced "
-					+ std::to_string(classified_shell_count)
-					+ " closed shells instead of exactly one.");
-		}
-		cell_result = classified_wall_builder.Solid();
-		}
-		metrics.merge_microseconds += static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now() - merge_start_time).count());
-		++metrics.merge_boolean_count;
-		#endif
 		{
 			TopoDS_Shape untrimmed_outer_union = fuse_all(
 				outer_volumes,
 				false,
-				nullptr,
 				cell_fuzzy_tolerance,
 				true);
 			++metrics.merge_boolean_count;
 			TopoDS_Shape untrimmed_gas_union = fuse_all(
 				inner_volumes,
 				false,
-				nullptr,
 				cell_fuzzy_tolerance,
 				true);
 			++metrics.merge_boolean_count;
@@ -2926,7 +1695,7 @@ fgcad_status fgcad_document_build_collector_system(
 						gp_Ax1(outlet_origin, outlet_tangent)).Shape();
 				}
 				++metrics.merge_boolean_count;
-				return fuse_all({blend, end}, false, nullptr, cell_fuzzy_tolerance, true);
+				return fuse_all({blend, end}, false, cell_fuzzy_tolerance, true);
 			};
 			auto outlet_profile_radii = radii(system->outlet_profile);
 			TopoDS_Shape outer_transition = flanged ? flange_transition(outer_outline, false) : loft_from_cut_outline(
@@ -2941,14 +1710,12 @@ fgcad_status fgcad_document_build_collector_system(
 			TopoDS_Shape outer_union = fuse_all(
 				{ trimmed_outer_union, outer_transition },
 				false,
-				nullptr,
 				cell_fuzzy_tolerance,
 				true);
 			++metrics.merge_boolean_count;
 			TopoDS_Shape gas_union = fuse_all(
 				{ trimmed_gas_union, gas_transition },
 				false,
-				nullptr,
 				cell_fuzzy_tolerance,
 				true);
 			++metrics.merge_boolean_count;
@@ -3241,6 +2008,7 @@ fgcad_status fgcad_document_build_collector_system(
 				"The collector build has no compatible branch gas domain or interface volumes.");
 		}
 
+		auto overlap_start = std::chrono::steady_clock::now();
 		double gas_fuzzy_tolerance = std::max(
 			Precision::Confusion() * 10.0,
 			1.0e-4);
@@ -3271,6 +2039,15 @@ fgcad_status fgcad_document_build_collector_system(
 		};
 		for (size_t index = 0; index < members.size(); ++index)
 		{
+			if (reuse_collector_wall && index < previous->second.overlaps.size()
+				&& previous->second.overlaps[index].first == members[index]->gas_key)
+			{
+				const auto& certificate = previous->second.overlaps[index];
+				replacement.overlaps.push_back(certificate);
+				every_interface_has_boolean_common &= certificate.second;
+				metrics.cache_flags |= FGCAD_CACHE_GAS_OVERLAP;
+				continue;
+			}
 			NCollection_List<TopoDS_Shape> overlap_arguments;
 			overlap_arguments.Append(collector_branch_gas_interfaces[index]);
 			overlap_arguments.Append(members[index]->gas_shape);
@@ -3278,6 +2055,7 @@ fgcad_status fgcad_document_build_collector_system(
 			overlap_cells.SetArguments(overlap_arguments);
 			overlap_cells.SetNonDestructive(true);
 			overlap_cells.SetRunParallel(true);
+			overlap_cells.SetUseOBB(use_obb);
 			overlap_cells.SetFuzzyValue(gas_fuzzy_tolerance);
 			overlap_cells.Perform();
 			NCollection_List<TopoDS_Shape> overlap_take;
@@ -3310,6 +2088,7 @@ fgcad_status fgcad_document_build_collector_system(
 				&& !overlap_cells.Shape().IsNull()
 				? shape_volume(overlap_cells.Shape())
 				: 0;
+			replacement.overlaps.emplace_back(members[index]->gas_key, common_volume > minimum_overlap_volume);
 			TopAbs_State branch_probe_state = TopAbs_UNKNOWN;
 			TopAbs_State runner_probe_state = TopAbs_UNKNOWN;
 			auto boundary_clearance = [&](const TopoDS_Shape& shape,
@@ -3321,10 +2100,7 @@ fgcad_status fgcad_document_build_collector_system(
 					face_explorer.More();
 					face_explorer.Next())
 				{
-					BRepExtrema_DistShapeShape distance(
-						probe_vertex,
-						face_explorer.Current());
-					distance.Perform();
+					BRepExtrema_DistShapeShape distance(probe_vertex, face_explorer.Current());
 					if (distance.IsDone() && distance.NbSolution() > 0)
 					{
 						clearance = std::min(clearance, distance.Value());
@@ -3382,6 +2158,8 @@ fgcad_status fgcad_document_build_collector_system(
 						+ "; runnerProbe=" + std::to_string(runner_probe_state) + ".");
 			}
 		}
+		metrics.overlap_us = elapsed_us(overlap_start);
+		auto gas_fusion_start = std::chrono::steady_clock::now();
 		if (every_interface_has_boolean_common)
 		{
 			gas_fusion_tolerance = 1.0e-1;
@@ -3421,6 +2199,7 @@ fgcad_status fgcad_document_build_collector_system(
 			candidate->SetArguments(gas_arguments);
 			candidate->SetNonDestructive(true);
 			candidate->SetRunParallel(true);
+			candidate->SetUseOBB(prune_assembly);
 			candidate->SetFuzzyValue(gas_fusion_tolerances[attempt]);
 			candidate->Perform();
 			if (!candidate->HasErrors())
@@ -3466,6 +2245,7 @@ fgcad_status fgcad_document_build_collector_system(
 			};
 			std::vector<TopoDS_Solid> gas_cells;
 			std::vector<gas_boundary_face_occurrence> gas_faces;
+			NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> gas_indices;
 			for (TopExp_Explorer explorer(candidate->GetAllParts(), TopAbs_SOLID);
 				explorer.More(); explorer.Next())
 			{
@@ -3486,16 +2266,9 @@ fgcad_status fgcad_document_build_collector_system(
 					explorer.More(); explorer.Next())
 				{
 					TopoDS_Face face = TopoDS::Face(explorer.Current());
-					auto occurrence = std::find_if(gas_faces.begin(), gas_faces.end(),
-						[&](const gas_boundary_face_occurrence& item)
-						{
-							return item.face.IsSame(face);
-						});
-					if (occurrence == gas_faces.end())
-					{
-						gas_faces.push_back({ face, 0, 0 });
-						occurrence = std::prev(gas_faces.end());
-					}
+					auto index = static_cast<size_t>(gas_indices.Add(face) - 1);
+					if (index == gas_faces.size()) gas_faces.push_back({face, 0, 0});
+					auto* occurrence = &gas_faces[index];
 					if (face.Orientation() == TopAbs_FORWARD)
 					{
 						++occurrence->forward_count;
@@ -3566,6 +2339,8 @@ fgcad_status fgcad_document_build_collector_system(
 				"The collector and member gas domains could not produce one closed fused solid;"
 					+ gas_fusion_failures.str() + ".");
 		}
+		metrics.gas_fusion_us = elapsed_us(gas_fusion_start);
+		auto gas_validation_start = std::chrono::steady_clock::now();
 		if (!BRepLib::OrientClosedSolid(complete_gas_solid))
 		{
 			throw std::runtime_error(
@@ -3601,18 +2376,8 @@ fgcad_status fgcad_document_build_collector_system(
 					+ "; valid=" + std::to_string(complete_gas_valid) + ".");
 		}
 
-		auto face_is_in_shape = [](const TopoDS_Face& face, const TopoDS_Shape& shape)
-		{
-			for (TopExp_Explorer explorer(shape, TopAbs_FACE);
-				explorer.More(); explorer.Next())
-			{
-				if (TopoDS::Face(explorer.Current()).IsSame(face))
-				{
-					return true;
-				}
-			}
-			return false;
-		};
+		NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> complete_faces;
+		TopExp::MapShapes(complete_gas_solid, TopAbs_FACE, complete_faces);
 		auto face_on_port_plane = [&](const TopoDS_Face& face,
 			const fgcad_frame& frame)
 		{
@@ -3649,7 +2414,7 @@ fgcad_status fgcad_document_build_collector_system(
 			std::vector<TopoDS_Face> result;
 			for (const TopoDS_Face& source : sources)
 			{
-				if (face_is_in_shape(source, complete_gas_solid)
+				if (complete_faces.Contains(source)
 					&& face_on_port_plane(source, frame))
 				{
 					append_unique_face(result, source);
@@ -3660,7 +2425,7 @@ fgcad_status fgcad_document_build_collector_system(
 						explorer.More(); explorer.Next())
 					{
 						TopoDS_Face face = TopoDS::Face(explorer.Current());
-						if (face_is_in_shape(face, complete_gas_solid)
+						if (complete_faces.Contains(face)
 							&& face_on_port_plane(face, frame))
 						{
 							append_unique_face(result, face);
@@ -3673,7 +2438,7 @@ fgcad_status fgcad_document_build_collector_system(
 						explorer.More(); explorer.Next())
 					{
 						TopoDS_Face face = TopoDS::Face(explorer.Current());
-						if (face_is_in_shape(face, complete_gas_solid)
+						if (complete_faces.Contains(face)
 							&& face_on_port_plane(face, frame))
 						{
 							append_unique_face(result, face);
@@ -3685,18 +2450,10 @@ fgcad_status fgcad_document_build_collector_system(
 		};
 		auto faces_share_edge = [](const TopoDS_Face& left, const TopoDS_Face& right)
 		{
-			for (TopExp_Explorer left_edge(left, TopAbs_EDGE);
-				left_edge.More(); left_edge.Next())
-			{
-				for (TopExp_Explorer right_edge(right, TopAbs_EDGE);
-					right_edge.More(); right_edge.Next())
-				{
-					if (left_edge.Current().IsSame(right_edge.Current()))
-					{
-						return true;
-					}
-				}
-			}
+			NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> edges;
+			TopExp::MapShapes(left, TopAbs_EDGE, edges);
+			for (TopExp_Explorer other(right, TopAbs_EDGE); other.More(); other.Next())
+				if (edges.Contains(other.Current())) return true;
 			return false;
 		};
 		auto validate_opening = [&](const std::vector<TopoDS_Face>& sources,
@@ -3801,23 +2558,81 @@ fgcad_status fgcad_document_build_collector_system(
 		replacement.gas_shape = complete_gas_solid;
 		++metrics.validation_count;
 
+		metrics.gas_validation_us = elapsed_us(gas_validation_start);
+		auto metal_start = std::chrono::steady_clock::now();
 		std::vector<TopoDS_Shape> direct_system_components{ collector_wall };
 		for (const runner_record* member : members)
 		{
 			direct_system_components.push_back(member->shape);
 		}
-		TopoDS_Shape direct_system_fuse = fuse_all(
-			direct_system_components,
-			true,
-			nullptr,
-			std::max(Precision::Confusion() * 10.0, 1.0e-4),
-			true);
-		if (solid_count(direct_system_fuse) != 1
-			|| !BRepCheck_Analyzer(direct_system_fuse, true, true).IsValid())
+		// The metal stops at each inlet plane. Only the gas domains intentionally
+		// overlap. Sew only complete matching planar annuli, never gas faces.
+		const double interface_tolerance = std::max(Precision::Confusion() * 10.0, 1.0e-4);
+		auto sew_metal = [&]() -> TopoDS_Shape
 		{
-			throw std::runtime_error(
-				"Direct Boolean runner/collector assembly did not produce one valid solid.");
+			if (!all_profiles_are_circular) return {};
+			BRepBuilderAPI_Sewing sewing(interface_tolerance, true, true, true, false);
+			std::vector<bool> matched(inlet_count);
+			for (const auto& face : shape_faces(collector_wall))
+			{
+				bool cap = false;
+				if (BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane)
+				{
+					for (size_t i = 0; i < inlet_count; ++i)
+					{
+						if (!face_on_port_plane(face, inlets[i].frame)) continue;
+						GProp_GProps properties;
+						BRepGProp::SurfaceProperties(face, properties);
+						if (properties.CentreOfMass().Distance(point(inlets[i].frame.origin)) > interface_tolerance)
+							continue;
+						GProp_GProps other;
+						BRepGProp::SurfaceProperties(members[i]->end_cap, other);
+						if (matched[i] || std::abs(properties.Mass() - other.Mass()) > interface_tolerance
+							|| properties.CentreOfMass().Distance(other.CentreOfMass()) > interface_tolerance)
+							return {};
+						cap = matched[i] = true;
+						break;
+					}
+				}
+				if (!cap) sewing.Add(face);
+			}
+			for (size_t i = 0; i < members.size(); ++i)
+			{
+				if (!matched[i]) return {};
+				bool removed = false;
+				for (const auto& face : shape_faces(members[i]->shape))
+				{
+					if (face.IsSame(members[i]->end_cap)) removed = true;
+					else sewing.Add(face);
+				}
+				if (!removed) return {};
+			}
+			sewing.Perform();
+			const auto& shape = sewing.SewedShape();
+			if (sewing.NbFreeEdges() || sewing.NbMultipleEdges() || shape.IsNull()
+				|| shape.ShapeType() != TopAbs_SHELL || !BRep_Tool::IsClosed(shape)) return {};
+			TopoDS_Solid solid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(shape)).Solid();
+			if (!BRepLib::OrientClosedSolid(solid)) return {};
+			return solid;
+		};
+		TopoDS_Shape direct_system_fuse;
+		if (sew_interfaces)
+		{
+			try { direct_system_fuse = sew_metal(); }
+			catch (const Standard_Failure&) { direct_system_fuse.Nullify(); }
+			if (direct_system_fuse.IsNull())
+			{
+				++metrics.fallback_count;
+				append_native_log("assembly", "Interface mismatch. Retrying with Boolean fusion.");
+			}
+			else ++metrics.sew_count;
 		}
+		if (direct_system_fuse.IsNull())
+		{
+			direct_system_fuse = fuse_all(direct_system_components, true, interface_tolerance, true);
+			++metrics.final_boolean_count;
+		}
+		metrics.metal_fusion_us = elapsed_us(metal_start);
 		if (std::any_of(
 			document->staged_runners.begin(),
 			document->staged_runners.end(),
@@ -3840,7 +2655,6 @@ fgcad_status fgcad_document_build_collector_system(
 			1.0e-4);
 		metrics.measured_gap = measured_gap;
 		metrics.selected_tolerance = selected_tolerance;
-		++metrics.final_boolean_count;
 		size_t published_shell_count = 0;
 		bool published_shell_closed = false;
 		for (TopExp_Explorer shell_explorer(fused, TopAbs_SHELL);
@@ -3863,6 +2677,7 @@ fgcad_status fgcad_document_build_collector_system(
 			std::chrono::duration_cast<std::chrono::microseconds>(
 				std::chrono::steady_clock::now() - final_validation_start).count());
 		++metrics.validation_count;
+		auto provenance_start = std::chrono::steady_clock::now();
 		remap_sources_to_result_surfaces(fused, replacement.sources);
 		std::vector<TopoDS_Face> published_faces = shape_faces(fused);
 		std::vector<gp_Pnt> published_face_centers;
@@ -3873,9 +2688,9 @@ fgcad_status fgcad_document_build_collector_system(
 		}
 		append_native_log(
 			"collector",
-			"Boolean-fused collector/member assembly: runners="
+			"Collector/member assembly: runners="
 				+ std::to_string(members.size())
-				+ "; finalBooleans=1.");
+				+ "; finalBooleans=" + std::to_string(metrics.final_boolean_count));
 		// The plane limits the collector itself. A return bend can legitimately
 		// cross the same infinite plane well outside the outlet footprint.
 		const gp_Pnt outlet_tip = point(gas_exit.origin);
@@ -3901,8 +2716,47 @@ fgcad_status fgcad_document_build_collector_system(
 					: "A runner obstructs the outlet. Move the runner clear of the outlet. Overrun: ")
 					+ std::to_string(maximum) + " mm.");
 		};
+		auto clearance_start = std::chrono::steady_clock::now();
 		check_outlet_extent(collector_wall, true);
 		check_outlet_extent(fused, false);
+		// A curved face can enter the outlet footprint without any vertex inside.
+		// Reject disjoint bounding boxes before invoking an exact intersection.
+		gp_Trsf to_outlet;
+		to_outlet.SetTransformation(gp_Ax3(outlet_tip, unit(gas_exit.tangent)));
+		for (const auto* member : members)
+		{
+			Bnd_Box box;
+			auto local = member->shape.Moved(TopLoc_Location(to_outlet));
+			BRepBndLib::Add(local, box, false);
+			auto possible = [&]()
+			{
+				auto low = box.CornerMin(), high = box.CornerMax();
+				return high.Z() > selected_tolerance && low.X() <= outlet_limit && high.X() >= -outlet_limit
+					&& low.Y() <= outlet_limit && high.Y() >= -outlet_limit;
+			};
+			if (!possible()) continue;
+			box.SetVoid();
+			BRepBndLib::AddOptimal(local, box, false, false);
+			if (!possible()) continue;
+			auto obstruction = BRepPrimAPI_MakeCylinder(
+				gp_Ax2(gp_Pnt(0, 0, selected_tolerance), gp_Dir(0, 0, 1)),
+				outlet_radius, box.CornerMax().Z() + 1).Shape();
+			BRepAlgoAPI_Common common;
+			NCollection_List<TopoDS_Shape> objects, tools;
+			objects.Append(local);
+			tools.Append(obstruction);
+			common.SetArguments(objects);
+			common.SetTools(tools);
+			common.SetNonDestructive(true);
+			common.SetUseOBB(true);
+			common.SetRunParallel(true);
+			common.Build();
+			if (!common.IsDone() || common.HasErrors())
+				throw std::runtime_error("Unable to verify runner clearance at the collector outlet.");
+			if (solid_count(common.Shape()) != 0)
+				throw std::runtime_error("A runner obstructs the outlet. Move the runner clear of the outlet.");
+		}
+		metrics.clearance_us = elapsed_us(clearance_start);
 		runner_source* published_outlet = nullptr;
 		for (runner_source& source : replacement.sources)
 		{
@@ -4015,6 +2869,14 @@ fgcad_status fgcad_document_build_collector_system(
 						+ std::to_string(nearest_distance));
 			}
 		}
+		metrics.provenance_us = elapsed_us(provenance_start) - metrics.clearance_us;
+		append_native_log("assembly-perf", "overlapUs=" + std::to_string(metrics.overlap_us)
+			+ "; gasFusionUs=" + std::to_string(metrics.gas_fusion_us)
+			+ "; gasValidationUs=" + std::to_string(metrics.gas_validation_us)
+			+ "; metalFusionUs=" + std::to_string(metrics.metal_fusion_us)
+			+ "; validationUs=" + std::to_string(metrics.validation_microseconds)
+			+ "; clearanceUs=" + std::to_string(metrics.clearance_us)
+			+ "; provenanceUs=" + std::to_string(metrics.provenance_us));
 		replacement.shape = fused;
 		metrics.total_microseconds = static_cast<uint64_t>(
 			std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4082,6 +2944,8 @@ fgcad_status fgcad_document_commit_collector_system_build(
 			throw std::invalid_argument(
 				"The collector publication commit does not match a completed active generation.");
 		}
+		for (const auto& runner_id : document->collectors.at(id).runner_ids)
+			document->runner_build_cache[runner_id] = document->runners.at(runner_id);
 		document->staged_runners.clear();
 		document->staged_collector_id.clear();
 		document->staged_generation_revision = 0;

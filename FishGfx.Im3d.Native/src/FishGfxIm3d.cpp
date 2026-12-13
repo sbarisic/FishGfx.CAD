@@ -398,9 +398,9 @@ fgim3d_status FGIM3D_CALL fgim3d_manipulate_pose(
         value->context.pushMatrix(pose_matrix);
 
         bool changed = false;
-        if (operation == FGIM3D_POSE_TRANSLATE) {
+        if (operation == FGIM3D_POSE_TRANSLATE || operation == FGIM3D_POSE_TRANSLATE_LOCAL) {
             float position[3] = { pose->position.x, pose->position.y, pose->position.z };
-            changed = Im3d::GizmoTranslation(id, position, false);
+            changed = Im3d::GizmoTranslation(id, position, operation == FGIM3D_POSE_TRANSLATE_LOCAL);
             pose->position = { position[0], position[1], position[2] };
         } else if (operation == FGIM3D_POSE_ROTATE) {
             changed = Im3d::GizmoRotation(id, rotation.m, false);

@@ -6,6 +6,7 @@ public enum Im3dPoseOperation
 {
 	Translate,
 	Rotate,
+	TranslateLocal,
 }
 
 public enum Im3dPrimitive

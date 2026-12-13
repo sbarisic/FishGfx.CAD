@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using FishGfx.Cad;
 using FishGfx.Im3d;
 
@@ -47,15 +46,6 @@ internal sealed partial class ManifoldCadApplication
 			return;
 		}
 		document.RemoveCollectorSystemAsync(system.Id).GetAwaiter().GetResult();
-		lock (collectorRunnerGeometry)
-		{
-			foreach ((Guid systemId, Guid runnerId) in collectorRunnerGeometry.Keys
-				.Where(key => key.SystemId == system.Id)
-				.ToArray())
-			{
-				collectorRunnerGeometry.Remove((systemId, runnerId));
-			}
-		}
 		viewport.RemoveRunner(system.Id);
 		foreach (Guid runnerId in members)
 		{
@@ -193,6 +183,7 @@ internal sealed partial class ManifoldCadApplication
 
 	private void BeginGizmoDraft(Im3dPose _)
 	{
+		if (builder.Routing is { } route) { route.BeforeDrag = route.Layout.OutletFrame; return; }
 		if (project.ActiveCollectorSystem != null)
 		{
 			EnsureCollectorDraft();
@@ -216,6 +207,12 @@ internal sealed partial class ManifoldCadApplication
 
 	private void PreviewGizmoPose(Im3dPose pose)
 	{
+		if (builder.Routing is { } route)
+		{
+			route.Invalidate();
+			route.Layout.OutletFrame = CadViewport.ToCadFrame(pose);
+			return;
+		}
 		if (project.ActiveCollectorSystem != null)
 		{
 			CollectorDraftState draft = EnsureCollectorDraft();
@@ -249,6 +246,7 @@ internal sealed partial class ManifoldCadApplication
 
 	private void CommitGizmoDraft(Im3dPose pose)
 	{
+		if (builder.Routing is { } route) { route.BeforeDrag = null; StartRouting(); return; }
 		PreviewGizmoPose(pose);
 		if (project.ActiveCollectorSystem != null)
 		{
@@ -426,6 +424,13 @@ internal sealed partial class ManifoldCadApplication
 
 	private bool CancelGizmoDraft()
 	{
+		if (builder.Routing is { BeforeDrag: { } prior } route)
+		{
+			route.Layout.OutletFrame = prior;
+			route.BeforeDrag = null;
+			viewport.SetSelectedFrame(route.Layout.Id,null,prior);
+			return true;
+		}
 		bool cancelled = CancelCollectorDraft();
 		if (partDraft == null)
 		{
@@ -502,7 +507,7 @@ internal sealed partial class ManifoldCadApplication
 		Guid? inletId = project.View.ActiveCollectorInletId;
 		if (active.CompactRadial)
 		{
-			if (index is < 0 or > 2) return;
+			if (index is < 0 or > 3) return;
 			var edit = CollectorSystemTransaction.Begin(project);
 			if (!edit.TryUpdateConstrainedGeometry(active.Id, system =>
 			{
@@ -512,8 +517,8 @@ internal sealed partial class ManifoldCadApplication
 					if (!system.AutoLength) system.MergeLength = value;
 				}
 				else if (index == 1) system.InletClearance = value;
-				else system.OutletProfile = system.OutletProfile with { WallThicknessMillimetres = value };
-				CompactCollector.Pack(system, CollectorProfiles(system));
+				else if (index == 2) system.OutletProfile = system.OutletProfile with { WallThicknessMillimetres = value };
+				CompactCollector.Pack(system, CollectorProfiles(system), entryDegrees: index == 3 ? value : null);
 			},evaluations,out string failure) || !edit.Commit(out failure))
 				ui.SetStatus(failure,true);
 			else RegenerateCollectorSystem(project.ActiveCollectorSystem);
@@ -593,243 +598,8 @@ internal sealed partial class ManifoldCadApplication
 		bool exactBuild = false
 	)
 	{
-		if (!autoMode || autoBuilder)
-		{
-			QueueCollectorRegeneration(system, exactBuild);
-			return;
-		}
-		RegenerateCollectorSystemSynchronously(system);
-	}
-
-	private void RegenerateCollectorSystemSynchronously(CadCollectorSystem system)
-	{
-		Stopwatch timing = Stopwatch.StartNew();
-		Dictionary<Guid, RunnerEvaluationResult> members = new();
-		bool nativeBuildStaged = false;
-		long generationRevision = system.GenerationRevision;
-		string dependencyHash = CadGeometryDependencyHash.Collector(project, system);
-		system.ExactBuild.Request(generationRevision, dependencyHash);
-		system.ExactBuild.TryBegin(generationRevision, dependencyHash);
-		Dictionary<Guid, string> runnerHashes = new();
-		foreach (CadCollectorInlet inlet in system.Inlets)
-		{
-			CadRunner runner = project.Runners.Single(item => item.Id == inlet.Binding.RunnerId);
-			string runnerHash = CadGeometryDependencyHash.Runner(project, runner);
-			runnerHashes[runner.Id] = runnerHash;
-			runner.ExactBuild.Request(runner.EditRevision, runnerHash);
-			runner.ExactBuild.TryBegin(runner.EditRevision, runnerHash);
-		}
-		ApplicationLog.Current?.Info(
-			$"Collector regeneration started: id={system.Id}; name={system.Name}; "
-				+ $"revision={generationRevision}; inlets={system.Inlets.Count}; "
-				+ $"runners={string.Join(",", system.Inlets.Select(inlet => inlet.Binding?.RunnerId))}"
-		);
-		try
-		{
-			foreach (CadCollectorInlet inlet in system.Inlets)
-			{
-				CadRunner runner = project.Runners.Single(item => item.Id == inlet.Binding.RunnerId);
-				RunnerNode terminalNode = runner.Graph.Nodes.Single(
-					node => node.Id == inlet.Binding.TerminalBezierNodeId);
-				CadFrame constrainedFrame = system.GetWorldInletFrame(inlet);
-				string startHandle = terminalNode.Properties.TryGetValue(
-					"startHandleLength",
-					out string storedStartHandle)
-						? storedStartHandle
-						: "<missing>";
-				string endHandle = terminalNode.Properties.TryGetValue(
-					"endHandleLength",
-					out string storedEndHandle)
-						? storedEndHandle
-						: "<missing>";
-				ApplicationLog.Current?.Info(
-					$"Collector terminal node: runner={runner.Id}; "
-						+ $"target=({constrainedFrame.Origin.X:R},"
-						+ $"{constrainedFrame.Origin.Y:R},{constrainedFrame.Origin.Z:R}); "
-						+ $"startHandle={startHandle}; "
-						+ $"endHandle={endHandle}; "
-						+ $"cachedEvaluations={evaluations.Count}"
-				);
-				if (evaluations.TryGetValue(
-						runner.Id,
-						out RunnerEvaluationResult previousEvaluation
-					)
-					&& previousEvaluation.Success)
-				{
-					CadFrame previousEnd = previousEvaluation.Chain.EndFrame;
-					CadPoint3 constraintChord =
-						constrainedFrame.Origin - previousEnd.Origin;
-					double chordTangentDot = constraintChord.Length > 1.0e-9
-						? CadPoint3.Dot(
-							constraintChord.Normalized(),
-							previousEnd.Tangent)
-						: 1;
-					ApplicationLog.Current?.Info(
-						$"Collector terminal constraint: runner={runner.Id}; "
-							+ $"distance={constraintChord.Length:R}; "
-							+ $"chordTangentDot={chordTangentDot:R}; "
-							+ $"tangentDot={CadPoint3.Dot(previousEnd.Tangent, constrainedFrame.Tangent):R}; "
-							+ $"startHandle={startHandle}; "
-							+ $"endHandle={endHandle}"
-					);
-				}
-				RunnerEvaluationResult result = project.EvaluateRunnerAsync(document, runner)
-					.GetAwaiter()
-					.GetResult();
-				evaluations[runner.Id] = result;
-				members[runner.Id] = result;
-				if (runner == ActiveRunner)
-				{
-					evaluation = result;
-				}
-				if (!result.Success)
-				{
-					throw new InvalidOperationException(string.Join(
-						Environment.NewLine,
-						result.Diagnostics.Select(item => item.Message)
-					));
-				}
-			}
-
-			PipeProfile requestedOutletProfile = system.OutletProfile;
-			PipeProfile areaPreservingOutletProfile =
-				CadCollectorSystem.AreaPreservingOutletProfile(
-					members.Values.Select(result => result.Chain.ActiveProfile),
-					requestedOutletProfile.WallThicknessMillimetres
-				);
-			system.OutletProfile = areaPreservingOutletProfile;
-			string areaPreservingDependencyHash =
-				CadGeometryDependencyHash.Collector(project, system);
-			if (!string.Equals(
-				dependencyHash,
-				areaPreservingDependencyHash,
-				StringComparison.OrdinalIgnoreCase
-			))
-			{
-				dependencyHash = areaPreservingDependencyHash;
-				system.ExactBuild.Request(generationRevision, dependencyHash);
-				system.ExactBuild.TryBegin(generationRevision, dependencyHash);
-			}
-			ApplicationLog.Current?.Info(
-				$"Collector area-preserving outlet: id={system.Id}; "
-					+ $"memberGasAreaMm2={members.Values.Sum(result => result.Chain.ActiveProfile.InnerAreaMillimetresSquared):R}; "
-					+ $"outerDiameterMm={areaPreservingOutletProfile.OuterDiameterMillimetres:R}; "
-					+ $"wallThicknessMm={areaPreservingOutletProfile.WallThicknessMillimetres:R}"
-			);
-
-			long evaluatedMilliseconds = timing.ElapsedMilliseconds;
-			timing.Restart();
-			nativeBuildStaged = true;
-			document.BeginCollectorSystemBuildAsync(system).GetAwaiter().GetResult();
-			int rebuiltRunnerCount = 0;
-			foreach (CadCollectorInlet inlet in system.Inlets)
-			{
-				CadRunner runner = project.Runners.Single(item => item.Id == inlet.Binding.RunnerId);
-				RunnerFeature[] currentGeometry = members[runner.Id].Chain.Features.ToArray();
-				bool reuse;
-				lock (collectorRunnerGeometry)
-				{
-					reuse = collectorRunnerGeometry.TryGetValue(
-							(system.Id, runner.Id),
-							out RunnerFeature[] previousGeometry
-						)
-						&& previousGeometry.SequenceEqual(currentGeometry);
-				}
-				if (!reuse)
-				{
-					document.BuildRunnerAsync(runner, members[runner.Id], system).GetAwaiter().GetResult();
-					rebuiltRunnerCount++;
-				}
-			}
-			long revision = document.BuildCollectorSystemAsync(system, members).GetAwaiter().GetResult();
-			long buildMilliseconds = timing.ElapsedMilliseconds;
-			timing.Restart();
-			CadRevisioned<CadTessellation> preview = document.TessellateCollectorSystemAsync(
-				system.Id,
-				InteractiveLinearDeflection,
-				InteractiveAngularDeflection
-			).GetAwaiter().GetResult();
-			if (preview.Revision != revision || revision != document.Revision)
-			{
-				throw new InvalidOperationException(
-					"Collector regeneration was superseded by a newer document revision.");
-			}
-			document.CommitCollectorSystemBuildAsync(system.Id, generationRevision)
-				.GetAwaiter()
-				.GetResult();
-			nativeBuildStaged = false;
-			foreach (CadCollectorInlet inlet in system.Inlets)
-			{
-				viewport.RemoveRunner(inlet.Binding.RunnerId);
-				runnerBuildErrors.Remove(inlet.Binding.RunnerId);
-				lock (collectorRunnerGeometry)
-				{
-					collectorRunnerGeometry[(system.Id, inlet.Binding.RunnerId)] =
-						members[inlet.Binding.RunnerId].Chain.Features.ToArray();
-				}
-			}
-			viewport.AddOrReplace(null, system.Id, preview.Value, true);
-			system.ExactBuild.TryPublish(generationRevision, dependencyHash);
-			foreach ((Guid runnerId, string runnerHash) in runnerHashes)
-			{
-				CadRunner runner = project.Runners.Single(item => item.Id == runnerId);
-				runner.ExactBuild.TryPublish(runner.EditRevision, runnerHash);
-			}
-			system.IsResolved = true;
-			system.Diagnostic = null;
-			ApplicationLog.Current?.Info(
-				$"Collector regeneration completed: id={system.Id}; revision={generationRevision}; "
-					+ $"rebuiltRunners={rebuiltRunnerCount}/{system.Inlets.Count}; "
-					+ $"evalMs={evaluatedMilliseconds}; buildMs={buildMilliseconds}; "
-					+ $"meshMs={timing.ElapsedMilliseconds}"
-			);
-			ui.SetStatus(
-				$"{system.Name} fused {system.Inlets.Count}->1 | eval {evaluatedMilliseconds} ms, "
-					+ $"runners {rebuiltRunnerCount}/{system.Inlets.Count}, "
-					+ $"build {buildMilliseconds} ms, mesh {timing.ElapsedMilliseconds} ms"
-			);
-		}
-		catch (Exception exception)
-		{
-			system.ExactBuild.Fail(generationRevision, exception.Message);
-			foreach ((Guid runnerId, _) in runnerHashes)
-			{
-				CadRunner runner = project.Runners.Single(item => item.Id == runnerId);
-				runner.ExactBuild.Fail(runner.EditRevision, exception.Message);
-			}
-			ApplicationLog.Current?.Exception(
-				$"Collector regeneration failed: id={system.Id}; name={system.Name}; "
-					+ $"revision={generationRevision}.",
-				exception
-			);
-			if (nativeBuildStaged)
-			{
-				try
-				{
-					document.AbortCollectorSystemBuildAsync(system.Id, generationRevision)
-						.GetAwaiter()
-						.GetResult();
-				}
-				catch (Exception abortException)
-				{
-					exception = new AggregateException(exception, abortException);
-				}
-			}
-			system.IsResolved = false;
-			system.Diagnostic = exception.Message;
-			viewport.MarkRunnerStale(system.Id);
-			viewport.SetCollectorDraft(
-				system,
-				null,
-				system.OutletFrame,
-				true,
-				evaluations
-			);
-			foreach (CadCollectorInlet inlet in system.Inlets)
-			{
-				runnerBuildErrors[inlet.Binding.RunnerId] = exception.Message;
-			}
-			ui.SetStatus($"{system.Name}: {exception.Message}", true);
-		}
+		bool synchronous = autoMode && !autoBuilder;
+		QueueCollectorRegeneration(system, exactBuild || synchronous);
+		if (synchronous) WaitForRegeneration();
 	}
 }

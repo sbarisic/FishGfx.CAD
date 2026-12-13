@@ -206,6 +206,49 @@ public sealed class CorsaFlangeCollectorTests
 	}
 
 	[Fact]
+	public async Task ParallelSewnAssemblyMatchesSerialBooleanGeometry()
+	{
+		var token = TestContext.Current.CancellationToken;
+		await using var fixture = await CorsaCollectorFixture.CreateAsync(token);
+		var system = fixture.Collector;
+		var doc = fixture.Document;
+		var members = fixture.MemberEvaluations;
+		await doc.BeginCollectorSystemBuildAsync(system, token);
+		await doc.BuildMembersAsync(system, fixture.Runners.ToDictionary(r => r.Id), members, 2, token);
+		await doc.BuildCollectorCoreAsync(system, members, CollectorAssembly.Sew, token);
+		var sewn = (await doc.GetBuildMetricsAsync(system.Id, token)).Value;
+		Assert.Equal(0u, sewn.FallbackCount);
+		Assert.Equal(0u, sewn.Operations.FinalBooleanCount);
+		var actual = await doc.MeasureGeometryAsync(system.Id, token);
+		var mesh = (await doc.TessellateCollectorSystemAsync(system.Id, 0.35, Math.PI/12, token)).Value;
+		await doc.AbortCollectorSystemBuildAsync(system.Id, system.GenerationRevision, token);
+
+		await doc.BeginCollectorSystemBuildAsync(system, token);
+		foreach (var runner in fixture.Runners)
+			await doc.BuildRunnerAsync(runner, members[runner.Id], system, token);
+		await doc.BuildCollectorSystemAsync(system, members, token);
+		await doc.CommitCollectorSystemBuildAsync(system.Id, system.GenerationRevision, CancellationToken.None);
+		var expected = await doc.MeasureGeometryAsync(system.Id, token);
+		var reference = (await doc.TessellateCollectorSystemAsync(system.Id, 0.35, Math.PI/12, token)).Value;
+		var serial = (await doc.GetBuildMetricsAsync(system.Id, token)).Value;
+		Assert.Equal(1u, serial.Operations.FinalBooleanCount);
+		Assert.Equal(serial.Topology.SolidCount, sewn.Topology.SolidCount);
+		Assert.Equal(serial.Topology.ShellCount, sewn.Topology.ShellCount);
+		Assert.Equal(serial.Topology.FaceCount, sewn.Topology.FaceCount);
+		static void Close(double a, double b) => Assert.InRange(Math.Abs(a-b), 0, Math.Abs(a) * 1e-6);
+		Close(expected.MetalVolume, actual.MetalVolume);
+		Close(expected.MetalArea, actual.MetalArea);
+		Close(expected.GasVolume, actual.GasVolume);
+		Close(expected.GasArea, actual.GasArea);
+		Assert.InRange((expected.Minimum.ToManaged() - actual.Minimum.ToManaged()).Length, 0, 0.0001);
+		Assert.InRange((expected.Maximum.ToManaged() - actual.Maximum.ToManaged()).Length, 0, 0.0001);
+		static string[] Mappings(CadTessellation value) => value.Faces
+			.Select(f => string.Join("|", f.Sources.Select(s => s.ToString()).Order()))
+			.Order().ToArray();
+		Assert.Equal(Mappings(reference), Mappings(mesh));
+	}
+
+	[Fact]
 	public async Task ReturnBendCanPassBeyondTheOutletPlaneAwayFromTheFlange()
 	{
 		var token = TestContext.Current.CancellationToken;
@@ -449,6 +492,10 @@ public sealed class CorsaFlangeCollectorTests
 				CadBuildCacheLayers.SystemAssembly
 			));
 			Assert.Equal(0u, changedSystemMetrics.Operations.MergeBooleanCount);
+			Assert.True(changedSystemMetrics.CacheLayers.HasFlag(CadBuildCacheLayers.GasOverlap));
+			Assert.Equal(1u, changedSystemMetrics.Operations.GasOverlapCount);
+			Assert.True(coldCollectorMetrics.Stages.GasFusion > TimeSpan.Zero);
+			Assert.True(coldCollectorMetrics.Stages.MetalFusion > TimeSpan.Zero);
 
 			double[] runnerMilliseconds = coldRunnerMetrics
 				.Select(metrics => metrics.Stages.Total.TotalMilliseconds)
@@ -615,6 +662,11 @@ public sealed class CorsaFlangeCollectorTests
 					gasPackagePath,
 					cancellationToken);
 				Assert.Equal(gasPackagePath, packageInfo.Path, ignoreCase: true);
+				var revision = reopened.Revision;
+				var archived = HeadlessCfdExport.ExportLoaded(reopened, reopenedPackage, gasPackagePath, out bool reused);
+				Assert.True(reused);
+				Assert.Equal(revision, reopened.Revision);
+				Assert.Equal(packageInfo, archived);
 			}
 
 			Assert.True(new FileInfo(stepPath).Length > 0);

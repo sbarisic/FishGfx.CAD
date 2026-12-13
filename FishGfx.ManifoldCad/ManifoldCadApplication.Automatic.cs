@@ -21,6 +21,8 @@ internal sealed partial class ManifoldCadApplication
 			throw new InvalidOperationException("Automatic graphical validation captured an empty frame.");
 		}
 
+		if (autoTurbo && currentScan?.State.Visible==true && viewport.TurboHits is not [{Preview:false},..]) throw new InvalidOperationException("Missing scan result.");
+		if (autoRoute || autoTurbo) return;
 		if (autoImport)
 		{
 			// The light file list must cover the dark viewport on the opening frame.
@@ -63,6 +65,54 @@ internal sealed partial class ManifoldCadApplication
 			+ $"mateCandidates={viewport.MateCandidateCount} "
 			+ $"screenshot={autoScreenshotPath}"
 		);
+		if (autoBuilder && !autoDraw && !autoCurves) CheckNewProject();
+	}
+
+	private void CheckNewProject()
+	{
+		var previous = project;
+		var priorDocument = document;
+		var scan = currentScan;
+		if (scan != null)
+		{
+			scan.State.FlipX = true;
+			scan.State.Rotation = CadQuaternion.FromEulerDegrees(new(13,42,-8));
+			scan.State.Scale = 70;
+			scan.State.Calibrated = true;
+			scan.State.Position = new(84,-16,68);
+		}
+		var expected = scan == null ? null : scan.State with { };
+		Activate("File");
+		Activate("New Project");
+		if (!ui.Modal) throw new InvalidOperationException("Missing new project confirmation.");
+		ui.BeginFrame();
+		ui.Update(0,0,false);
+		Render(0,0,"artifacts/new-project-dialog.png");
+		ui.CloseNewProject(false);
+		if (ui.Modal || project != previous || document != priorDocument || project.Runners.Count != 4)
+			throw new InvalidOperationException("Cancelling New Project lost the manifold.");
+		Activate("New Project");
+		ui.CloseNewProject(true);
+		if (ui.Modal || project.Id == previous.Id || document == priorDocument || project.Parts.Count != 0 ||
+			project.Mates.Count != 0 || project.Runners.Count != 0 || project.CollectorSystems.Count != 0 ||
+			evaluation != null || evaluations.Count != 0 || selectedPart != null || selectedMate != null ||
+			viewport.MateCandidateCount != 0 || viewport.Routes.Length != 0 || viewport.CurveCount != 0)
+			throw new InvalidOperationException("New Project retained CAD geometry. " + ui.Status);
+		if (currentScan != scan || viewport.Reference != scan || project.View.Reference != expected ||
+			!ReferenceEquals(currentScan?.State,project.View.Reference))
+			throw new InvalidOperationException("New Project lost the reference mesh or its placement.");
+		Render(0,0,"artifacts/new-project.png");
+		var file = Path.GetFullPath("artifacts/builder/new-project.fgcad");
+		SaveProject(file);
+		if (ui.Error) throw new InvalidOperationException(ui.Status);
+		var loaded = CadProjectArchive.Load(file).Project;
+		if (loaded.Id != project.Id || loaded.Parts.Count != 0 || loaded.Runners.Count != 0 ||
+			loaded.View.Reference != project.View.Reference)
+			throw new InvalidOperationException("Fresh project did not round-trip.");
+		ImportStep(Path.GetFullPath("data/corsa_flange.step"));
+		if (project.Parts.Count != 1 || builder.Tool != BuildTool.Runner || currentScan != scan || ui.Error)
+			throw new InvalidOperationException("Fresh flange import failed. " + ui.Status);
+		Console.WriteLine($"NEW_PROJECT_OK scan={scan != null}");
 	}
 
 	private void CheckFlangePreviews()
@@ -80,6 +130,55 @@ internal sealed partial class ManifoldCadApplication
 		}
 	}
 
+	private void WaitForSearch()
+	{
+		var wait=System.Diagnostics.Stopwatch.StartNew();
+		while(optimization!=null)
+		{
+			if(wait.Elapsed.TotalSeconds>30) throw new TimeoutException("Length search timed out.");
+			if (mainThreadActions.TryDequeue(out var next)) next();
+			else Thread.Sleep(2);
+		}
+	}
+
+	private void CheckCurveOrbit(CadRect bounds)
+	{
+		// Replay through the normal HUD capture and viewport update path.
+		void Frame(Vector2 mouse, RightButton right)
+		{
+			ui.BeginFrame();
+			Update(1f / 60, (float)timer.Elapsed.TotalSeconds, mouse, right);
+		}
+		var before = new ManifoldViewState();
+		var after = new ManifoldViewState();
+		viewport.CaptureView(before);
+		var projected = viewport.Project(evaluation.Chain.EndFrame.Origin);
+		var point = bounds.Minimum + new Vector2(projected.X, projected.Y);
+		var press = new RightButton(true, true, false);
+		var hold = new RightButton(true, false, false);
+		var release = new RightButton(false, false, true);
+
+		Frame(point, press);
+		Frame(point + new Vector2(1, 1), hold);
+		Frame(point, release);
+		viewport.CaptureView(after);
+		if (menu != "Curve" || after.YawDegrees != before.YawDegrees || after.PitchDegrees != before.PitchDegrees)
+			throw new InvalidOperationException("Right-click must open the curve menu without orbiting.");
+		menu = null;
+		Frame(point, press);
+		Frame(point + new Vector2(24, 12), hold);
+		viewport.CaptureView(after);
+		if (after.YawDegrees == before.YawDegrees || after.PitchDegrees == before.PitchDegrees)
+			throw new InvalidOperationException("Right-drag did not orbit the camera in Curve Edit.");
+		Frame(point, hold);
+		Frame(point, release);
+		if (menu != null) throw new InvalidOperationException("Returning to the drag origin opened the curve menu.");
+		viewport.RestoreView(before);
+		viewport.VisiblePorts(bounds);
+		nodeCanvas.ClearSelection();
+		Console.WriteLine("CURVE_ORBIT_OK");
+	}
+
 	private void CheckCurveEditing(CadRect bounds)
 	{
 		Directory.CreateDirectory("artifacts");
@@ -91,6 +190,41 @@ internal sealed partial class ManifoldCadApplication
 		OpenProject(draftPath);
 		if (ui.Error) throw new InvalidOperationException(ui.Status);
 		CheckFlangePreviews();
+		Activate("Curve Edit");
+		nodeCanvas.SelectBySource(evaluation.Chain.Features[^1].NodeId,ActiveGraph);
+		var beforeSplit=evaluation.Chain.Features.ToArray();
+		var early=beforeSplit.First(f=>f.Kind==RunnerFeatureKind.CubicBezier);
+		nodeCanvas.SelectBySource(early.NodeId,ActiveGraph);
+		EditWaypoint(nodeCanvas.SelectedNode,true,CubicSpan.From(early).At(0.41321));
+		WaitForRegeneration();
+		if((evaluation.Chain.EndFrame.Origin-beforeSplit[^1].ExitFrame.Origin).Length>0.0001)
+			throw new InvalidOperationException("Split displaced a downstream waypoint.");
+		EditWaypoint(nodeCanvas.SelectedNode,false);
+		WaitForRegeneration();
+		if((evaluation.Chain.EndFrame.Origin-beforeSplit[^1].ExitFrame.Origin).Length>0.0001)
+			throw new InvalidOperationException("Merge displaced a downstream waypoint.");
+		HistoryStep(false);
+		WaitForRegeneration();
+		HistoryStep(false);
+		WaitForRegeneration();
+		nodeCanvas.SelectBySource(beforeSplit[^1].NodeId,ActiveGraph);
+		var lengths=project.Runners.Select(r=>evaluations[r.Id].LengthMillimetres).ToArray();
+		project.CurveSettings=new(TargetLength:lengths.Max()+6);
+		StartOptimization(true);
+		CancelProposal();
+		StartOptimization(true);
+		WaitForSearch();
+		if(proposal?.Changes.Length!=4) throw new InvalidOperationException("Missing multi-runner preview.");
+		AcceptProposal();
+		WaitForRegeneration();
+		if(project.Runners.Any(r=>Math.Abs(CurrentLength(r).Millimetres-project.CurveSettings.TargetLength)>2))
+			throw new InvalidOperationException("Four-runner length search missed its target.");
+		HistoryStep(false);
+		WaitForRegeneration();
+		if(project.Runners.Where((r,i)=>Math.Abs(CurrentLength(r).Millimetres-lengths[i])>0.001).Any())
+			throw new InvalidOperationException("Multi-runner undo failed.");
+		project.CurveSettings=new();
+		Activate("Select");
 		viewport.SetOrbit(-40, 20, false);
 		Render(0, 0, "artifacts/flange-preview.png");
 		viewport.SetOrbit(35, 24, false);
@@ -100,6 +234,7 @@ internal sealed partial class ManifoldCadApplication
 		Activate("Curve Edit");
 		if (viewport.CurveCount != 4 || viewport.FreeEndCount != 4)
 			throw new InvalidOperationException("Expected four editable paths after rebuilding.");
+		CheckCurveOrbit(bounds);
 		foreach (var runner in project.Runners)
 		{
 			var frame = evaluations[runner.Id].Chain.EndFrame;
@@ -164,6 +299,14 @@ internal sealed partial class ManifoldCadApplication
 		if ((evaluation.Chain.EndFrame.Origin - moved).Length > 1e-5)
 			throw new InvalidOperationException("Handle movement was not committed.");
 		var selected = nodeCanvas.SelectedNode.Id;
+		HistoryStep(false);
+		WaitForRegeneration();
+		if ((evaluation.Chain.EndFrame.Origin-terminal.ExitFrame.Origin).Length > 1e-5)
+			throw new InvalidOperationException("Undo did not restore the waypoint.");
+		HistoryStep(true);
+		WaitForRegeneration();
+		if ((evaluation.Chain.EndFrame.Origin-moved).Length > 1e-5)
+			throw new InvalidOperationException("Redo did not restore the waypoint.");
 		RequestExactRebuild();
 		WaitForRegeneration();
 		if (builder.Tool != BuildTool.CurveEdit || nodeCanvas.SelectedNode?.Id != selected ||
@@ -182,6 +325,53 @@ internal sealed partial class ManifoldCadApplication
 		if (ui.Error) throw new InvalidOperationException(ui.Status);
 		Activate("Select");
 		Activate("Curve Edit");
+		var last=evaluation.Chain.Features[^1];
+		nodeCanvas.SelectBySource(last.NodeId,ActiveGraph);
+		viewport.SelectedHandle=RunnerPathPointKind.End;
+		ui.Inspect(true);
+		ui.CurvePage=0;
+		ui.BeginFrame();
+		UpdatePrecision(default);
+		ui.Update(0,0,false);
+		viewport.Update(bounds,input,Vector2.Zero,0,true);
+		Render(0,0,"artifacts/curve-point.png");
+		var origin=last.ExitFrame.Origin;
+		SetCurveNumber(0,origin.X+0.123);
+		WaitForRegeneration();
+		if ((evaluation.Chain.EndFrame.Origin-(origin+new CadPoint3(0.123,0,0))).Length>0.0001)
+			throw new InvalidOperationException("Numeric field lost precision.");
+		HistoryStep(false);
+		WaitForRegeneration();
+		// The long first extension deliberately crosses a neighboring runner.
+		var routes=viewport.Routes;
+		var crossing=RunnerClearanceService.Measure(routes.Single(r=>r.Id==project.Runners[0].Id),routes,viewport.Surfaces(),true);
+		if(crossing.Object!="Runner" || crossing.Gap>=0) throw new InvalidOperationException("Missed the extension collision.");
+		SelectRunner(project.Runners[1].Id);
+		nodeCanvas.SelectBySource(evaluation.Chain.Features[^1].NodeId,ActiveGraph);
+		ui.Inspect(true);
+		var initialLength=evaluation.LengthMillimetres;
+		ui.CurvePage=2;
+		SetCurveNumber(0,initialLength+5);
+		StartOptimization(false);
+		WaitForSearch();
+		if(proposal==null || evaluation.LengthMillimetres!=initialLength)
+			throw new InvalidOperationException("Search changed the live model.");
+		UpdatePrecision(default);
+		ui.Update(0,0,false);
+		viewport.Update(bounds,input,Vector2.Zero,0,true);
+		Render(0,0,"artifacts/curve-length-preview.png");
+		AcceptProposal();
+		WaitForRegeneration();
+		if(Math.Abs(evaluation.LengthMillimetres-project.CurveSettings.TargetLength)>project.CurveSettings.Tolerance)
+			throw new InvalidOperationException("Length fit missed the target.");
+		HistoryStep(false);
+		WaitForRegeneration();
+		if(Math.Abs(evaluation.LengthMillimetres-initialLength)>0.001)
+			throw new InvalidOperationException("Undo lost the initial runner length.");
+		ui.Inspect(false);
+		viewport.SetQuad(true);
+		Render(0,0,"artifacts/curve-quad.png");
+		viewport.SetQuad(false);
 		Console.WriteLine("CURVE_EDIT_OK extended=4 reopened=4");
 	}
 
@@ -605,6 +795,7 @@ internal sealed partial class ManifoldCadApplication
 
 	private unsafe void CaptureScreenshot(string path)
 	{
+		Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
 		using System.Drawing.Bitmap bitmap = new(window.Width, window.Height,
 			System.Drawing.Imaging.PixelFormat.Format32bppArgb);
 		System.Drawing.Rectangle rectangle = new(0, 0, bitmap.Width, bitmap.Height);

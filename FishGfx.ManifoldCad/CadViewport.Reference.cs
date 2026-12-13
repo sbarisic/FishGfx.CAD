@@ -30,6 +30,7 @@ internal sealed partial class CadViewport
 		scan.State.Position = CadPoint3.FromVector3(focus);
 		scan.State.Scale = distance / (1.35 * scan.Source.Size);
 		scan.State.Rotation = CadQuaternion.Identity;
+		scan.State.FlipX = scan.State.FlipY = scan.State.FlipZ = false;
 		scan.State.Calibrated = false;
 	}
 
@@ -39,11 +40,14 @@ internal sealed partial class CadViewport
 		var state = Reference.State;
 		var (pose, interaction) = im3dContext.ManipulatePose(0x52454631u,
 			ScanTool == ReferenceTool.Rotate ? Im3dPoseOperation.Rotate : Im3dPoseOperation.Translate,
-			new Im3dPose(state.Position.ToVector3(), state.Orientation()));
+			new Im3dPose(state.Position.ToVector3(), state.GizmoRotation(state.Orientation())));
 		if (!interaction.Changed) return;
-		var q = pose.Rotation;
-		state.Position = CadPoint3.FromVector3(pose.Position);
-		state.Rotation = new CadQuaternion(q.X, q.Y, q.Z, q.W).Normalized();
+		if (ScanTool == ReferenceTool.Move) state.Position = CadPoint3.FromVector3(pose.Position);
+		else
+		{
+			var q = state.GizmoRotation(pose.Rotation);
+			state.Rotation = new CadQuaternion(q.X, q.Y, q.Z, q.W).Normalized();
+		}
 		Reference.Motion();
 	}
 

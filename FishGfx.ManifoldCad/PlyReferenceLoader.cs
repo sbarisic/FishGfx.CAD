@@ -196,6 +196,21 @@ internal sealed unsafe class PlyReferenceLoader : IDisposable
 		internal int Count, Id;
 	}
 
+	internal Vector3[] TurboSamples(float scale,CancellationToken token)
+	{
+		var occupied=new HashSet<(int,int,int)>();
+		var result=new List<Vector3>();
+		float factor=scale/1.6f;
+		for(int i=0;i<vertexCount;i++)
+		{
+			if((i&4095)==0) token.ThrowIfCancellationRequested();
+			var p=Point(i);
+			var v=(p-Center)*factor;
+			if(occupied.Add(((int)MathF.Floor(v.X),(int)MathF.Floor(v.Y),(int)MathF.Floor(v.Z)))) result.Add(p);
+		}
+		return result.ToArray();
+	}
+
 	internal ReferenceLevel Simplify(int level, CancellationToken token)
 	{
 		float extent = Math.Max(max.X - min.X, Math.Max(max.Y - min.Y, max.Z - min.Z));

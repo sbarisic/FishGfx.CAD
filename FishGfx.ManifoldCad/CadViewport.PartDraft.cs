@@ -178,7 +178,7 @@ internal sealed partial class CadViewport
 		}
 	}
 
-	private static CadPoint3[] SampleFeature(RunnerFeature feature)
+	internal static CadPoint3[] SampleFeature(RunnerFeature feature)
 	{
 		if (feature.Kind == RunnerFeatureKind.CubicBezier)
 		{

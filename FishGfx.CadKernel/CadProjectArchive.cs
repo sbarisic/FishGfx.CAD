@@ -121,6 +121,15 @@ public static class CadProjectArchive
 		ManifoldViewState view = JsonSerializer.Deserialize<ManifoldViewState>(
 			ReadText(archive, ViewEntry), Options) ?? new ManifoldViewState();
 		ValidateView(view);
+		view.Turbos ??= new();
+		foreach(var (id,value) in view.Turbos.ToArray())
+		{
+			if(value==null || !double.IsFinite(value.BaseDegrees) || !double.IsFinite(value.InletDegrees) ||
+				!double.IsFinite(value.CompressorDegrees)) view.Turbos.Remove(id);
+			else view.Turbos[id]=value with { Opacity=Math.Clamp(value.Opacity,10,100),Parts=value.Parts&15,
+				BaseDegrees=value.BaseDegrees%360,InletDegrees=(value.InletDegrees%360+360)%360,
+				CompressorDegrees=(value.CompressorDegrees%360+360)%360 };
+		}
 
 		ManifoldProject project = new()
 		{
@@ -172,6 +181,9 @@ public static class CadProjectArchive
 			project.AddLoadedMate(mate);
 		}
 
+		project.FlangeFillets = graphResult.FlangeFillets;
+		project.LastFilletRadius = graphResult.LastFilletRadius;
+		project.CurveSettings = graphResult.Settings;
 		foreach (CadRunner runner in graphResult.Runners)
 		{
 			if (project.Mates.All(mate => mate.Id != runner.StartMateId))
@@ -208,7 +220,7 @@ public static class CadProjectArchive
 
 		bool compatibleArchive = manifest.Version >= 4
 			&& !manifest.IsDraft
-			&& manifest.NativeAbiVersion == CadBuildCompatibility.NativeAbiVersion
+			&& manifest.NativeAbiVersion is CadBuildCompatibility.NativeAbiVersion or 15 or CadBuildCompatibility.GeometryAbiVersion
 			&& string.Equals(
 				manifest.BuilderVersion,
 				CadBuildCompatibility.BuilderVersion,

@@ -5,6 +5,46 @@ namespace FishGfx.ManifoldCad;
 
 internal sealed partial class ManifoldCadApplication
 {
+	// Main-thread identity also rejects delayed completions after a retry at the same revision.
+	private readonly Dictionary<Guid, RegenerationRequest> latestRequests = new();
+	// Only the serial regeneration worker publishes progress. Rendering never
+	// takes the native document lock to read it.
+	private sealed record BuildProgress(long Started, string Stage);
+	private volatile BuildProgress rebuildProgress;
+	private void BuildStage(string stage)
+	{
+		var progress = rebuildProgress;
+		if (progress == null) return;
+		rebuildProgress = progress with { Stage = stage };
+		ApplicationLog.Current?.Info($"Exact rebuild after {Environment.TickCount64-progress.Started} ms: {stage}");
+	}
+
+	// Keep just the latest requested interaction. Never wait on the native queue
+	// from a runner click, or replay a click against a different model.
+	private sealed record DeferredInteraction(long Epoch, string Revision, string Label, Action Run);
+	private DeferredInteraction afterBuild;
+
+	private bool DeferInteraction(string label, Action run)
+	{
+		afterBuild = null;
+		if (!HasPendingRegeneration()) return false;
+		afterBuild = new(projectEpoch, CurveEditHistory.Identity(project), label, run);
+		return true;
+	}
+
+	private void ResumeInteraction()
+	{
+		if (afterBuild is not { } pending || HasPendingRegeneration()) return;
+		if (pending.Epoch != projectEpoch || pending.Revision != CurveEditHistory.Identity(project) || ui.Error)
+		{
+			afterBuild = null;
+			return;
+		}
+		if (ui.Modal || ui.Typing || menu != null || viewport.PointerBusy || viewport.Dragging != null) return;
+		afterBuild = null;
+		TryOperation(pending.Run);
+	}
+
 	private static readonly TimeSpan PreviewDebounce = TimeSpan.FromMilliseconds(16);
 
 	private abstract record RegenerationRequest(
@@ -63,7 +103,8 @@ internal sealed partial class ManifoldCadApplication
 		long EvaluationMilliseconds,
 		long BuildMilliseconds,
 		long TessellationMilliseconds,
-		Exception Error
+		Exception Error,
+		CadTriangleBvh Picking = null
 	);
 
 	private sealed record CollectorRegenerationCompletion(
@@ -74,7 +115,8 @@ internal sealed partial class ManifoldCadApplication
 		long EvaluationMilliseconds,
 		long BuildMilliseconds,
 		long TessellationMilliseconds,
-		Exception Error
+		Exception Error,
+		CadTriangleBvh Picking = null
 	);
 
 	private void QueueRunnerRegeneration(CadRunner runner, bool exactBuild = false)
@@ -121,8 +163,7 @@ internal sealed partial class ManifoldCadApplication
 		{
 			return;
 		}
-		CadCollectorSystem snapshot = system.DeepClone();
-		if (snapshot.Inlets.Any(inlet => inlet.Binding == null))
+		if (system.Inlets.Any(inlet => inlet.Binding == null))
 		{
 			RejectCollectorRegeneration(
 				system,
@@ -130,7 +171,7 @@ internal sealed partial class ManifoldCadApplication
 			);
 			return;
 		}
-		Guid[] runnerIds = snapshot.Inlets
+		Guid[] runnerIds = system.Inlets
 			.Select(inlet => inlet.Binding.RunnerId)
 			.ToArray();
 		if (runnerIds.Distinct().Count() != runnerIds.Length)
@@ -154,23 +195,15 @@ internal sealed partial class ManifoldCadApplication
 		{
 			try
 			{
-				var profiles = CollectorProfiles(system);
-				var outlet = CadCollectorSystem.AreaPreservingOutletProfile(profiles,system.OutletProfile.WallThicknessMillimetres);
-				if (outlet != system.OutletProfile || profiles.Where((p,i) =>
-					p.ApproximateOuterRadiusMillimetres != system.Inlets[i].BranchOuterRadiusMillimetres).Any())
-				{
-					CompactCollector.Pack(system,profiles);
-					system.RecalculateBranchPaths();
-					system.CommitEdit();
-					snapshot = system.DeepClone();
-				}
+				ExactGeneration.ResolveProfiles(project, system);
 			}
 			catch (Exception error)
 			{
-				RejectCollectorRegeneration(system,error.Message);
+				RejectCollectorRegeneration(system, error.Message);
 				return;
 			}
 		}
+		var snapshot = system.DeepClone();
 		Dictionary<Guid, CadRunner> runners = new();
 		Dictionary<Guid, RunnerGraphPlan> plans = new();
 		Dictionary<Guid, string> runnerDependencyHashes = new();
@@ -231,12 +264,17 @@ internal sealed partial class ManifoldCadApplication
 		string diagnostic
 	)
 	{
+		latestRequests.Remove(system.Id);
+		lock (regenerationLock) pendingRegenerations.Remove(system.Id);
+		system.ExactBuild.MarkStale(system.GenerationRevision);
 		system.IsResolved = false;
 		system.Diagnostic = diagnostic;
 		viewport.MarkRunnerStale(system.Id);
 		foreach (CadCollectorInlet inlet in system.Inlets.Where(inlet =>
 			inlet.Binding != null))
 		{
+			var member = project.Runners.FirstOrDefault(r => r.Id == inlet.Binding.RunnerId);
+			member?.ExactBuild.MarkStale(member.EditRevision);
 			viewport.MarkRunnerStale(inlet.Binding.RunnerId);
 		}
 		ApplicationLog.Current?.Error(
@@ -248,6 +286,7 @@ internal sealed partial class ManifoldCadApplication
 
 	private void QueueRegeneration(RegenerationRequest request)
 	{
+		latestRequests[request.OwnerId] = request;
 		lock (regenerationLock)
 		{
 			pendingRegenerations[request.OwnerId] = request;
@@ -290,21 +329,30 @@ internal sealed partial class ManifoldCadApplication
 				continue;
 			}
 
-			if (request is RunnerRegenerationRequest runnerRequest)
+			if (request.ExactBuild)
+				rebuildProgress = new(Environment.TickCount64, "Evaluating curves");
+			try
 			{
-				RunnerRegenerationCompletion completion =
-					await ExecuteRunnerRegenerationAsync(runnerRequest, cancellationToken)
-						.ConfigureAwait(false);
-				mainThreadActions.Enqueue(() => ApplyRunnerRegeneration(completion));
+				if (request is RunnerRegenerationRequest runnerRequest)
+				{
+					RunnerRegenerationCompletion completion =
+						await ExecuteRunnerRegenerationAsync(runnerRequest, cancellationToken)
+							.ConfigureAwait(false);
+					mainThreadActions.Enqueue(() => ApplyLatest(request, () => ApplyRunnerRegeneration(completion)));
+				}
+				else
+				{
+					CollectorRegenerationCompletion completion =
+						await ExecuteCollectorRegenerationAsync(
+							(CollectorRegenerationRequest)request,
+							cancellationToken
+						).ConfigureAwait(false);
+					mainThreadActions.Enqueue(() => ApplyLatest(request, () => ApplyCollectorRegeneration(completion)));
+				}
 			}
-			else
+			finally
 			{
-				CollectorRegenerationCompletion completion =
-					await ExecuteCollectorRegenerationAsync(
-						(CollectorRegenerationRequest)request,
-						cancellationToken
-					).ConfigureAwait(false);
-				mainThreadActions.Enqueue(() => ApplyCollectorRegeneration(completion));
+				rebuildProgress = null;
 			}
 		}
 	}
@@ -359,6 +407,7 @@ internal sealed partial class ManifoldCadApplication
 			}
 			cancellationToken.ThrowIfCancellationRequested();
 			timing.Restart();
+			BuildStage($"Building {request.Runner.Name}");
 			nativeBuildStaged = true;
 			await document.BeginRunnerBuildAsync(
 				request.Runner.Id,
@@ -376,6 +425,7 @@ internal sealed partial class ManifoldCadApplication
 			}
 			cancellationToken.ThrowIfCancellationRequested();
 			timing.Restart();
+			BuildStage("Generating display mesh");
 			CadTessellation preview = (await document.TessellateRunnerAsync(
 				request.Runner.Id,
 				InteractiveLinearDeflection,
@@ -388,6 +438,9 @@ internal sealed partial class ManifoldCadApplication
 				throw new OperationCanceledException("Runner regeneration was superseded.");
 			}
 			cancellationToken.ThrowIfCancellationRequested();
+			BuildStage("Indexing faces for selection");
+			var picking = new CadTriangleBvh(preview, cancellationToken);
+			BuildStage("Publishing runner");
 			bool published = request.ExactState.TryPublish(
 				request.Revision,
 				request.DependencyHash,
@@ -410,7 +463,8 @@ internal sealed partial class ManifoldCadApplication
 				evaluationMilliseconds,
 				buildMilliseconds,
 				tessellationMilliseconds,
-				null
+				null,
+				picking
 			);
 		}
 		catch (Exception exception)
@@ -506,7 +560,11 @@ internal sealed partial class ManifoldCadApplication
 			if (request.ExactBuild)
 			{
 				Dictionary<Guid, RunnerEvaluationResult> previewResults = new(results);
-				mainThreadActions.Enqueue(() => ApplyCollectorDraftPreview(request, previewResults));
+				mainThreadActions.Enqueue(() =>
+				{
+					if (ReferenceEquals(latestRequests.GetValueOrDefault(request.OwnerId), request))
+						ApplyCollectorDraftPreview(request, previewResults);
+				});
 			}
 			if (!request.ExactBuild)
 			{
@@ -527,41 +585,12 @@ internal sealed partial class ManifoldCadApplication
 				request.System,
 				cancellationToken
 			).ConfigureAwait(false);
-			foreach (CadCollectorInlet inlet in request.System.Inlets)
-			{
-				Guid runnerId = inlet.Binding.RunnerId;
-				RunnerFeature[] currentGeometry = results[runnerId].Chain.Features.ToArray();
-				bool reuse;
-				lock (collectorRunnerGeometry)
+			rebuiltRunnerCount = await ExactGeneration.StageAsync(document, request.System, request.Runners,
+				results, () =>
 				{
-					reuse = collectorRunnerGeometry.TryGetValue(
-							(request.System.Id, runnerId),
-							out RunnerFeature[] previousGeometry
-						)
-						&& previousGeometry.SequenceEqual(currentGeometry);
-				}
-				if (!reuse)
-				{
-					await document.BuildRunnerAsync(
-						request.Runners[runnerId],
-						results[runnerId],
-						request.System,
-						cancellationToken
-					).ConfigureAwait(false);
-					rebuiltRunnerCount++;
-				}
-				if (IsSuperseded(request))
-				{
-					throw new OperationCanceledException(
-						"Collector regeneration was superseded.");
-				}
-				cancellationToken.ThrowIfCancellationRequested();
-			}
-			await document.BuildCollectorSystemAsync(
-				request.System,
-				results,
-				cancellationToken
-			).ConfigureAwait(false);
+					cancellationToken.ThrowIfCancellationRequested();
+					if (IsSuperseded(request)) throw new OperationCanceledException("Collector regeneration was superseded.");
+				}, cancellationToken, BuildStage).ConfigureAwait(false);
 			buildMilliseconds = timing.ElapsedMilliseconds;
 			if (IsSuperseded(request))
 			{
@@ -569,6 +598,7 @@ internal sealed partial class ManifoldCadApplication
 			}
 			cancellationToken.ThrowIfCancellationRequested();
 			timing.Restart();
+			BuildStage("Generating display mesh");
 			CadTessellation preview = (await document.TessellateCollectorSystemAsync(
 				request.System.Id,
 				InteractiveLinearDeflection,
@@ -581,9 +611,13 @@ internal sealed partial class ManifoldCadApplication
 				throw new OperationCanceledException("Collector regeneration was superseded.");
 			}
 			cancellationToken.ThrowIfCancellationRequested();
-			bool published = request.ExactState.TryPublish(
-				request.Revision,
-				request.DependencyHash,
+			BuildStage("Indexing faces for selection");
+			var picking = new CadTriangleBvh(preview, cancellationToken);
+			var group = request.RunnerExactStates.Select(pair => (pair.Value,
+				request.Runners[pair.Key].EditRevision, request.RunnerDependencyHashes[pair.Key]))
+				.Append((request.ExactState, request.Revision, request.DependencyHash)).ToArray();
+			BuildStage("Publishing collector");
+			bool published = CadExactBuildState.TryPublishGroup(group,
 				() => document.CommitCollectorSystemBuildAsync(
 					request.System.Id,
 					request.System.GenerationRevision,
@@ -597,14 +631,6 @@ internal sealed partial class ManifoldCadApplication
 				);
 			}
 			staged = false;
-			lock (collectorRunnerGeometry)
-			{
-				foreach ((Guid runnerId, RunnerEvaluationResult result) in results)
-				{
-					collectorRunnerGeometry[(request.System.Id, runnerId)] =
-						result.Chain.Features.ToArray();
-				}
-			}
 			return new CollectorRegenerationCompletion(
 				request,
 				results,
@@ -613,7 +639,8 @@ internal sealed partial class ManifoldCadApplication
 				evaluationMilliseconds,
 				buildMilliseconds,
 				tessellationMilliseconds,
-				null
+				null,
+				picking
 			);
 		}
 		catch (Exception exception)
@@ -643,6 +670,13 @@ internal sealed partial class ManifoldCadApplication
 				exception
 			);
 		}
+	}
+
+	private void ApplyLatest(RegenerationRequest request, Action apply)
+	{
+		if (!ReferenceEquals(latestRequests.GetValueOrDefault(request.OwnerId), request)) return;
+		latestRequests.Remove(request.OwnerId);
+		apply();
 	}
 
 	private bool IsSuperseded(RegenerationRequest request)

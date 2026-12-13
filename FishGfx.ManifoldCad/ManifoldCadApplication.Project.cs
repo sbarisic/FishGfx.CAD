@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using FishGfx.Cad;
 
@@ -47,7 +46,6 @@ internal sealed partial class ManifoldCadApplication
 			};
 			document.ReplaceStepAsync(replacement, path).GetAwaiter().GetResult();
 			project.ReplacePart(selectedPart.Id, replacementPath);
-			ClearCollectorRunnerGeometry();
 			UploadPart(selectedPart);
 			RegenerateRunnersForPart(selectedPart.Id);
 			RefreshUi();
@@ -141,7 +139,6 @@ internal sealed partial class ManifoldCadApplication
 			target.Rebind(pending.Topology.Value, pending.LocalFrame.Value, pending.RadiusMillimetres);
 			selectedMate = target;
 
-			ClearCollectorRunnerGeometry();
 			RegenerateRunnersForMate(target.Id);
 			RefreshUi();
 			ui.SetStatus($"Mate '{selectedMate.Name}' bound to exact topology.");
@@ -305,6 +302,7 @@ internal sealed partial class ManifoldCadApplication
 
 	private void SelectRunner(Guid runnerId)
 	{
+		afterBuild = null;
 		DiscardCollectorDraft();
 		DiscardPartDraft();
 		if (!project.SetActiveRunner(runnerId))
@@ -315,7 +313,7 @@ internal sealed partial class ManifoldCadApplication
 			item => item.Binding?.RunnerId == runnerId);
 		project.SetActiveCollector(system?.Id, system?.CompactRadial == true ? null : inlet?.Id);
 		evaluation = evaluations.TryGetValue(runnerId, out RunnerEvaluationResult value)
-			? value : project.EvaluateRunnerAsync(document, ActiveRunner).GetAwaiter().GetResult();
+			? value : HasPendingRegeneration() ? null : project.EvaluateRunnerAsync(document, ActiveRunner).GetAwaiter().GetResult();
 		nodeCanvas.ClearSelection();
 		viewport.SetActiveRunner(runnerId);
 		RefreshUi();
@@ -323,127 +321,9 @@ internal sealed partial class ManifoldCadApplication
 
 	private void RegenerateRunner(CadRunner runner, bool exactBuild = false)
 	{
-		if (!autoMode || autoBuilder)
-		{
-			QueueRunnerRegeneration(runner, exactBuild);
-			return;
-		}
-		RegenerateRunnerSynchronously(runner);
-	}
-
-	private void RegenerateRunnerSynchronously(CadRunner runner)
-	{
-		CadCollectorSystem collector = project.CollectorSystems.FirstOrDefault(system =>
-			system.Inlets.Any(inlet => inlet.Binding?.RunnerId == runner.Id));
-		if (collector != null)
-		{
-			RegenerateCollectorSystem(collector);
-			return;
-		}
-
-		string dependencyHash = CadGeometryDependencyHash.Runner(project, runner);
-		runner.ExactBuild.Request(runner.EditRevision, dependencyHash);
-		runner.ExactBuild.TryBegin(runner.EditRevision, dependencyHash);
-		Stopwatch timing = Stopwatch.StartNew();
-		RunnerEvaluationResult result = project.EvaluateRunnerAsync(document, runner).GetAwaiter().GetResult();
-		long evaluationMilliseconds = timing.ElapsedMilliseconds;
-		evaluations[runner.Id] = result;
-		if (runner == ActiveRunner)
-			evaluation = result;
-
-		if (!result.Success)
-		{
-			runnerBuildErrors[runner.Id] = string.Join(
-				Environment.NewLine,
-				result.Diagnostics.Select(item => item.Message)
-			);
-			runner.ExactBuild.Fail(
-				runner.EditRevision,
-				runnerBuildErrors[runner.Id]
-			);
-			ApplicationLog.Current?.Error(
-				$"Runner evaluation failed: id={runner.Id}; name={runner.Name}; "
-					+ runnerBuildErrors[runner.Id]
-			);
-			viewport.MarkRunnerStale(runner.Id);
-			viewport.SetBezierInvalid(
-				runner.Id,
-				result.Diagnostics.FirstOrDefault(item => item.NodeId.HasValue)?.NodeId
-			);
-			ui.SetStatus(runnerBuildErrors[runner.Id], true);
-			return;
-		}
-
-		try
-		{
-			bool nativeBuildStaged = false;
-			timing.Restart();
-			try
-			{
-				nativeBuildStaged = true;
-				document.BeginRunnerBuildAsync(runner.Id).GetAwaiter().GetResult();
-				long revision = document.BuildRunnerAsync(runner, result).GetAwaiter().GetResult();
-				long buildMilliseconds = timing.ElapsedMilliseconds;
-				timing.Restart();
-				CadRevisioned<CadTessellation> preview = document.TessellateRunnerAsync(
-					runner.Id,
-					InteractiveLinearDeflection,
-					InteractiveAngularDeflection
-				).GetAwaiter().GetResult();
-				long tessellationMilliseconds = timing.ElapsedMilliseconds;
-
-				if (preview.Revision != revision || revision != document.Revision)
-				{
-					throw new InvalidOperationException(
-						"Runner regeneration was superseded by a newer document revision."
-					);
-				}
-				document.CommitRunnerBuildAsync(runner.Id).GetAwaiter().GetResult();
-				nativeBuildStaged = false;
-
-				timing.Restart();
-				viewport.AddOrReplace(null, runner.Id, preview.Value, true);
-				runner.ExactBuild.TryPublish(runner.EditRevision, dependencyHash);
-				if (runner == ActiveRunner)
-				{
-					UpdateBezierEditor(nodeCanvas.SelectedNode);
-				}
-				long uploadMilliseconds = timing.ElapsedMilliseconds;
-				runnerBuildErrors.Remove(runner.Id);
-				Console.WriteLine(
-					$"[Manifold CAD] Regenerated {runner.Name}: eval={evaluationMilliseconds} ms, "
-						+ $"build={buildMilliseconds} ms, mesh={tessellationMilliseconds} ms, "
-						+ $"upload={uploadMilliseconds} ms"
-				);
-				string lengthDescription = result.LengthIsToleranceControlled
-					? "tolerance-controlled kernel length"
-					: "exact line/arc length";
-				ui.SetStatus(
-					$"{runner.Name} {result.LengthMillimetres:F2} mm | "
-						+ $"{lengthDescription} | exact solid valid | "
-						+ $"eval {evaluationMilliseconds} ms, build {buildMilliseconds} ms, "
-						+ $"mesh {tessellationMilliseconds} ms, upload {uploadMilliseconds} ms"
-				);
-			}
-			finally
-			{
-				if (nativeBuildStaged)
-				{
-					document.AbortRunnerBuildAsync(runner.Id).GetAwaiter().GetResult();
-				}
-			}
-		}
-		catch (Exception exception)
-		{
-			runner.ExactBuild.Fail(runner.EditRevision, exception.Message);
-			ApplicationLog.Current?.Exception(
-				$"Runner regeneration failed: id={runner.Id}; name={runner.Name}.",
-				exception
-			);
-			runnerBuildErrors[runner.Id] = exception.Message;
-			viewport.MarkRunnerStale(runner.Id);
-			ui.SetStatus($"{runner.Name}: {exception.Message}", true);
-		}
+		bool synchronous = autoMode && !autoBuilder;
+		QueueRunnerRegeneration(runner, exactBuild || synchronous);
+		if (synchronous) WaitForRegeneration();
 	}
 
 	private void CommitRunnerOrSystemEdit(CadRunner runner)
@@ -517,6 +397,8 @@ internal sealed partial class ManifoldCadApplication
 		}
 	}
 
+	private readonly Dictionary<Guid, IReadOnlyList<NativeTopologyDescriptor>> partTopology = new();
+
 	private void UploadPart(CadPart part)
 	{
 		CadRevisioned<CadTessellation> preview = document.TessellatePartAsync(part.Id).GetAwaiter().GetResult();
@@ -532,6 +414,7 @@ internal sealed partial class ManifoldCadApplication
 
 		if (topology.Revision == document.Revision)
 		{
+			partTopology[part.Id] = topology.Value;
 			viewport.SetMateCandidates(part, topology.Value);
 			viewport.SetMates(project);
 		}
@@ -539,6 +422,7 @@ internal sealed partial class ManifoldCadApplication
 
 	private void SelectViewportItem(CadViewportSelection selection)
 	{
+		afterBuild = null;
 		CadGeometrySourceRef? source = selection.Sources?
 			.OrderBy(item => item.SourceKind switch
 			{
@@ -592,15 +476,20 @@ internal sealed partial class ManifoldCadApplication
 		selectedPart = project.Parts.FirstOrDefault(part => part.Id == selection.PartId.Value);
 		selectedMate = project.Mates.FirstOrDefault(mate => mate.PartId == selection.PartId.Value
 			&& mate.Topology?.TopologyId == selection.TopologyId);
-		CadRevisioned<IReadOnlyList<NativeTopologyDescriptor>> topology = document.GetTopologyAsync(
-			selection.PartId.Value
-		).GetAwaiter().GetResult();
-		selectedTopology = topology.Value.FirstOrDefault(item => item.Topology.TopologyId == selection.TopologyId);
+		// Select against the same topology used to draw the part, even while
+		// the document worker is busy constructing a collector.
+		selectedTopology = partTopology.GetValueOrDefault(selection.PartId.Value)?
+			.FirstOrDefault(item => item.Topology.TopologyId == selection.TopologyId);
 		hasSelectedTopology = selectedTopology != null;
 		RefreshUi();
 
 		if (hasSelectedTopology && selection.IsMateCandidate)
 		{
+			if (HasPendingRegeneration())
+			{
+				ui.SetStatus("Select the port again after regeneration to create a mate.");
+				return;
+			}
 			CreateOrRebindMate();
 			return;
 		}

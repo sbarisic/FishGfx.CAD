@@ -10,6 +10,11 @@ internal static class Program
 		log.Info($"Log file: {log.Path}");
 		try
 		{
+			if (args.FirstOrDefault() == "--benchmark-cad")
+			{
+				CadBenchmark.Run(args[1..]);
+				return 0;
+			}
 			if (args.Length == 3
 				&& string.Equals(args[0], "--export-cfd", StringComparison.OrdinalIgnoreCase))
 			{

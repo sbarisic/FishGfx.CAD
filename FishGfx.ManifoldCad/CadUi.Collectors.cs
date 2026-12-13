@@ -12,6 +12,10 @@ internal sealed partial class CadUi
 	};
 	internal event Action<CollectorOutletKind> CollectorOutletChanged;
 
+	private readonly Button collectorTurbo = new() { Text="Turbo", Position=new Vector2(214,537), Size=new(78,30), Visible=false };
+	private readonly Button autoRouteButton = new() { Text = "Auto Route Runners", Position = new Vector2(16, 537), Size = new(192,30), Visible = false };
+	internal event Action AutoRouteRequested;
+
 	private void CreateOutletSelector()
 	{
 		outletSelector.AddItem(new DropDownItem("G25-550 V-band", CollectorOutletKind.GarrettG25));
@@ -21,6 +25,13 @@ internal sealed partial class CadUi
 			if (!synchronizing) CollectorOutletChanged?.Invoke((CollectorOutletKind)item.UserData);
 		};
 		inspectorPanel.AddChild(outletSelector);
+		autoRouteButton.OnButtonPressed += (_,mouse,_) =>
+		{
+			if (mouse == global::FishUI.FishMouseButton.Left) AutoRouteRequested?.Invoke();
+		};
+		inspectorPanel.AddChild(autoRouteButton);
+		collectorTurbo.OnButtonPressed+=(_,mouse,_)=>{ if(mouse==global::FishUI.FishMouseButton.Left) TurboCommand?.Invoke("Open"); };
+		inspectorPanel.AddChild(collectorTurbo);
 	}
 
 	internal void SetCollector(
@@ -44,24 +55,27 @@ internal sealed partial class CadUi
 		rotation[2].Value = (float)eulerDegrees.Z;
 		if (system.CompactRadial)
 		{
+			autoRouteButton.Visible = true;
+			collectorTurbo.Visible=system.HasG25;
 			outletSelector.Visible = true;
 			outletSelector.SelectIndex(system.HasG25 ? 0 : 1);
-			inspectorPanel.Size = new(CadLayout.RightWidth, 708);
+			inspectorPanel.Size = new(CadLayout.RightWidth, 748);
 			for (int i = 0; i < parameters.Length; ++i)
 			{
-				parameterLabels[i].Position = new Vector2(16,368+i*55);
-				parameters[i].Position = new Vector2(16,393+i*55);
+				parameterLabels[i].Position = new Vector2(16,368+i*55 + (i >= 3 ? 40 : 0));
+				parameters[i].Position = new Vector2(16,393+i*55 + (i >= 3 ? 40 : 0));
 			}
 		}
+		PlaceFillets(system.CompactRadial ? 728 : 528);
 		double id = system.OutletBore;
 		(string Label, double Value)[] fields = system.CompactRadial
 			? new[]
 			{
-				($"Length mm (0 = Auto {system.OutletProfile.OuterDiameterMillimetres:0.#})", system.AutoLength ? 0 : system.MergeLength),
+				($"Merge height mm (0 = Auto {system.OutletProfile.OuterDiameterMillimetres:0.#})", system.AutoLength ? 0 : system.MergeLength),
 				("Inlet clearance mm", system.InletClearance),
 				(system.HasG25 ? "Merge wall mm" : "Outlet wall mm", system.OutletProfile.WallThicknessMillimetres),
-				("Outlet ID mm", id),
-				(system.HasG25 ? "Flange OD mm" : "Outlet OD mm", system.HasG25 ? G25Flange.Diameter : system.OutletProfile.OuterDiameterMillimetres),
+				("Inlet angle from axis (0-35 deg)", CompactCollector.EntryDegrees(system)),
+				(system.HasG25 ? $"Outlet ID mm (flange OD {G25Flange.Diameter})" : $"Outlet ID mm (OD {system.OutletProfile.OuterDiameterMillimetres:0.#})", id),
 				(system.HasG25 ? $"Area mm2  {system.InletArea:0} > {system.OutletArea:0}   Change %" : "Total inlet area mm2",
 					system.HasG25 ? 100*(system.OutletArea/system.InletArea-1) : system.InletArea),
 			}
@@ -83,7 +97,7 @@ internal sealed partial class CadUi
 			bool visible = index < fields.Length;
 			parameterLabels[index].Visible = visible;
 			parameters[index].Visible = visible;
-			parameters[index].Disabled = visible && (system.CompactRadial ? index >= 3 : inlet == null && index == 2);
+			parameters[index].Disabled = visible && (system.CompactRadial ? index >= 4 : inlet == null && index == 2);
 			if (visible)
 			{
 				parameterLabels[index].Text = fields[index].Label;

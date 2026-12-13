@@ -92,6 +92,60 @@ public sealed class CompactCollectorTests
 		Assert.True(outer.Min(Radius) >= 31.7-0.0001);
 	}
 
+	[Theory]
+	[InlineData(20)]
+	[InlineData(35)]
+	public void ShortG25TapersSmoothlyFromTheTiltedRim(double degrees)
+	{
+		var frame = new CadFrame(default,new(1,0,0),new(0,1,0));
+		var system = CollectorPlacementSolver.Layout(new() { OutletKind = CollectorOutletKind.GarrettG25,
+			AutoLength = false, MergeLength = 58 },frame,4,42.4,2,degrees);
+		var vertices = new List<CadMeshVertex>();
+		double area = CompactCollectorMesh.Append(system,frame,[19.2,19.2,19.2,19.2],vertices,[],[]);
+		Assert.InRange(area,system.OutletArea*0.999,system.OutletArea);
+		Assert.Equal(CompactCollector.Reach(system),-vertices.Min(v => v.X),4);
+		foreach (var inlet in system.Inlets)
+		{
+			var f = inlet.LocalFrame;
+			var radial = (f.Origin with { X = 0 }).Normalized();
+			Assert.True(CompactCollector.ValidEntry(inlet,system.MergeLength-system.OutletTransitionSetback));
+			Assert.Equal(-Math.Sin(degrees*Math.PI/180),CadPoint3.Dot(radial,f.Tangent),8);
+			Assert.True(((inlet.BranchPath.Spans[0].Control1Local-f.Origin).Normalized()-f.Tangent).Length < 1e-8);
+			// Follow the shortest generator. A pinched loft overshoots 45 degrees
+			// here, then abruptly flattens again just before the common join.
+			var samples = vertices.Where(v => v.X <= -system.OutletTransitionSetback+1e-4)
+				.Select(v => (P:new CadPoint3(v.X,v.Y,v.Z), N:new CadPoint3(v.NormalX,v.NormalY,v.NormalZ)))
+				.Where(v => Math.Abs(CadPoint3.Dot(v.P,f.Binormal)) < 1e-4 &&
+					CadPoint3.Dot(v.P,radial) > 39 && CadPoint3.Dot(v.N,radial) > 0.6)
+				.DistinctBy(v => v.P.X).OrderBy(v => v.P.X).ToArray();
+			Assert.True(samples.Length >= 32);
+			Assert.True((samples[0].P - f.Origin - f.Normal*21.2).Length < 1e-4);
+			Assert.True((samples[0].N - f.Normal).Length < 1e-4);
+			for (int j = 1; j < samples.Length; j++)
+			{
+				var step = samples[j].P-samples[j-1].P;
+				Assert.InRange(-CadPoint3.Dot(step,radial)/step.X,0,1);
+				Assert.True((samples[j].N-samples[j-1].N).Length < 0.05);
+			}
+		}
+	}
+
+	[Fact]
+	public void AngledRepackPreservesPoseAndRejectsRimFolds()
+	{
+		var pose = new CadFrame(new(21,3,44),new(2,1,-1),new(0,1,0));
+		var system = CollectorPlacementSolver.Layout(new() { OutletKind = CollectorOutletKind.GarrettG25 },pose,4,42.4,2,20);
+		var changed = CollectorPlacementSolver.Layout(system,pose,4,45,2);
+		Assert.Equal(pose,changed.OutletFrame);
+		Assert.Equal(20,CompactCollector.EntryDegrees(changed),8);
+		foreach (double invalid in new[] { -1d, 36, double.NaN })
+			Assert.Throws<ArgumentException>(() => CollectorPlacementSolver.Layout(system,pose,4,42.4,2,invalid));
+		system.AutoLength = false;
+		system.MergeLength = 35;
+		Assert.Throws<ArgumentException>(() => CollectorPlacementSolver.Layout(system,pose,4,42.4,2,35));
+		Assert.Equal(20,CompactCollector.EntryDegrees(system),8);
+	}
+
 	[Fact]
 	public void UnorderedTipsUseTheNearestMatchingSlots()
 	{

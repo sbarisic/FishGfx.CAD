@@ -43,30 +43,83 @@ internal static class CompactCollector
 		return (low + high) / 2;
 	}
 
+	// The inlet frames are already persisted, cloned, and included in CAD cache keys.
+	internal const double MaxEntryDegrees = 35;
+	internal static double EntryDegrees(CadCollectorSystem system)
+	{
+		if (!system.CompactRadial || system.Inlets.Count == 0) return 0;
+		var t = system.Inlets[0].LocalFrame.Tangent;
+		return Math.Min(MaxEntryDegrees, Math.Atan2(Math.Sqrt(t.Y*t.Y + t.Z*t.Z), t.X)*180/Math.PI);
+	}
+
+	// Distance from the mounting face to the upstream edge of the furthest rim.
+	internal static double Reach(CadCollectorSystem system) => system.MergeLength +
+		system.Inlets.Max(i => i.BranchOuterRadiusMillimetres * Math.Abs(i.LocalFrame.Normal.X));
+
+	internal static double ShortLength(CadCollectorSystem system) =>
+		Math.Ceiling((system.HasG25 ? G25Flange.Back : 0) + 1.95 * system.Inlets.Max(i => i.BranchOuterRadiusMillimetres));
+
+	internal static bool ValidEntry(CadCollectorInlet inlet, double run)
+	{
+		var radial = inlet.LocalFrame.Origin with { X = 0 };
+		if (radial.LengthSquared < 1e-12) return false;
+		var t = inlet.LocalFrame.Tangent;
+		double inward = -CadPoint3.Dot(radial.Normalized(), t);
+		return inward >= -1e-8 && t.X >= Math.Cos(MaxEntryDegrees*Math.PI/180)-1e-8
+			&& Math.Abs(t.X*t.X + inward*inward - 1) < 1e-14
+			&& run >= 1.8 * inlet.BranchOuterRadiusMillimetres * inward;
+	}
+
 	internal static void Pack(CadCollectorSystem system, IReadOnlyList<RunnerSectionProfile> profiles,
-		IReadOnlyList<CadFrame> tips = null, bool addedEnd = false)
+		IReadOnlyList<CadFrame> tips = null, bool addedEnd = false, bool fixedOutlet = false, double? entryDegrees = null)
 	{
 		int n = system.Inlets.Count;
 		if (profiles.Count != n || n < 2) throw new ArgumentException("Each inlet needs a runner profile.");
-		system.OutletProfile = CadCollectorSystem.AreaPreservingOutletProfile(profiles, system.OutletProfile.WallThicknessMillimetres);
-		double length = system.AutoLength ? system.OutletProfile.OuterDiameterMillimetres : system.MergeLength;
+		double degrees = entryDegrees ?? EntryDegrees(system);
+		if (degrees > 0 && profiles.Any(p => p.Kind != RunnerProfileKind.CircularPipe))
+			throw new ArgumentException("Use a circular pipe section before each angled inlet.");
+		if (!double.IsFinite(degrees) || degrees is < 0 or > MaxEntryDegrees)
+			throw new ArgumentException($"Inlet angle must be between 0 and {MaxEntryDegrees} degrees from the outlet axis.");
+		var (sin,cos) = Math.SinCos(degrees*Math.PI/180);
+		var outletProfile = CadCollectorSystem.AreaPreservingOutletProfile(profiles, system.OutletProfile.WallThicknessMillimetres);
+		double length = system.AutoLength ? outletProfile.OuterDiameterMillimetres : system.MergeLength;
 		if (!double.IsFinite(length) || length <= 0 || !double.IsFinite(system.InletClearance) || system.InletClearance <= 0)
 			throw new ArgumentException("Merge length and clearance must be positive.");
 		double back = system.OutletKind == CollectorOutletKind.GarrettG25 ? G25Flange.Back : 0;
 		if (length <= back + 1e-3)
 			throw new ArgumentException("The G25 merge must be longer than the 16.2 mm flange body.");
-		if (tips == null)
+		// The rim moves axially by r*sin(angle) as the tilt unwinds. Allow
+		// extra run for the peak rate of the smoothstep blend (1.5).
+		double rimRise = profiles.Max(p => p.ApproximateOuterRadiusMillimetres)*sin;
+		double minLength = back + 1.8*rimRise/0.54;
+		if (length < minLength)
+			throw new ArgumentException($"Use at least {Math.Ceiling(minLength*10)/10:0.0} mm merge length or reduce the inlet angle.");
+		system.OutletProfile = outletProfile;
+		if (tips == null && !fixedOutlet)
 		{
 			var outlet = system.OutletFrame;
 			system.OutletFrame = new(outlet.Origin + outlet.Tangent*(length + system.Inlets[0].LocalFrame.Origin.X),
 				outlet.Tangent, outlet.Normal);
 		}
 		system.MergeLength = length;
-		system.OutletTransitionSetback = back + 0.46 * (length - back);
+		// Give the shorter, outboard side of an inclined inlet more room
+		// to taper. Preserve the existing join for parallel inlets.
+		double extra = system.OutletKind == CollectorOutletKind.GarrettG25
+			? Math.Min(0.06*(length-back), 0.4*rimRise) : 0;
+		system.OutletTransitionSetback = back + 0.46 * (length - back) - extra;
 		system.BranchEndHandleLength = length / 3;
 		system.CompactRadial = true;
 		CadPoint3[] directions = new CadPoint3[n];
-		if (tips != null)
+		if (fixedOutlet)
+		{
+			for (int i = 0; i < n; i++)
+			{
+				var offset = system.Inlets[i].LocalFrame.Origin with { X = 0 };
+				double angle = (i + (n == 4 ? 0.5 : 0)) * Math.Tau / n;
+				directions[i] = offset.LengthSquared > 1e-10 ? offset.Normalized() : new(0, Math.Cos(angle), Math.Sin(angle));
+			}
+		}
+		else if (tips != null)
 		{
 			var center = tips.Aggregate(CadPoint3.Zero, (sum, p) => sum + p.Origin) / n;
 			var axis = tips.Aggregate(CadPoint3.Zero, (sum, p) => sum + p.Tangent);
@@ -103,7 +156,8 @@ internal static class CompactCollector
 		{
 			var inlet = system.Inlets[i];
 			var radial = directions[i];
-			inlet.LocalFrame = new(new CadPoint3(-length,0,0) + radial * ring, new(1,0,0), radial);
+			inlet.LocalFrame = new(new CadPoint3(-length,0,0) + radial * ring,
+				new CadPoint3(cos,0,0) - radial*sin, new CadPoint3(sin,0,0) + radial*cos);
 			inlet.BranchOuterRadiusMillimetres = profiles[i].ApproximateOuterRadiusMillimetres;
 			inlet.BranchStartHandleLength = length / 3;
 			inlet.MergeStation = 0.5;

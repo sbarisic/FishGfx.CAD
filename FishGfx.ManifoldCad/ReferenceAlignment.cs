@@ -11,9 +11,26 @@ internal static class ReferenceAlignment
 		return new((float)r.X, (float)r.Y, (float)r.Z, (float)r.W);
 	}
 
+	private static CadPoint3 Reflect(this ReferenceMeshState state, CadPoint3 offset) =>
+		new(state.FlipX ? -offset.X : offset.X, state.FlipY ? -offset.Y : offset.Y, state.FlipZ ? -offset.Z : offset.Z);
+
+	internal static CadPoint3 ToWorld(this ReferenceMeshState state, CadPoint3 centeredPoint) =>
+		state.Position + state.Reflect(state.Rotation.Rotate(centeredPoint))*state.Scale;
+
+	// The rotation gizmo requires a proper rotation. Conjugate it by the
+	// reflection so dragging a world ring still turns in the indicated direction.
+	// This conversion is its own inverse.
+	internal static Quaternion GizmoRotation(this ReferenceMeshState state, Quaternion rotation)
+	{
+		var axis = state.Reflect(new(rotation.X,rotation.Y,rotation.Z));
+		if (state.FlipX ^ state.FlipY ^ state.FlipZ) axis = -axis;
+		return new(axis.ToVector3(),rotation.W);
+	}
+
 	internal static Matrix4x4 Model(this ReferenceMeshState state, Vector3 center) =>
-		Matrix4x4.CreateTranslation(-center) * Matrix4x4.CreateScale((float)state.Scale)
-		* Matrix4x4.CreateFromQuaternion(state.Orientation()) * Matrix4x4.CreateTranslation(state.Position.ToVector3());
+		Matrix4x4.CreateTranslation(-center) * Matrix4x4.CreateFromQuaternion(state.Orientation())
+		* Matrix4x4.CreateScale(state.Reflect(new(state.Scale,state.Scale,state.Scale)).ToVector3())
+		* Matrix4x4.CreateTranslation(state.Position.ToVector3());
 
 	internal static ReferenceMeshState Calibrate(ReferenceMeshState state, CadPoint3 a, CadPoint3 b, double mm)
 	{
@@ -21,7 +38,7 @@ internal static class ReferenceAlignment
 		if (length <= 1e-10 || !double.IsFinite(mm) || mm <= 0)
 			throw new ArgumentException("Pick distinct points and enter a positive length in mm.");
 		double scale = mm / length;
-		return state with { Scale = scale, Position = state.Position + state.Rotation.Rotate(a) * (state.Scale - scale),
+		return state with { Scale = scale, Position = state.Position + state.Reflect(state.Rotation.Rotate(a)) * (state.Scale - scale),
 			Calibrated = true, Locked = true };
 	}
 
@@ -45,6 +62,8 @@ internal static class ReferenceAlignment
 		}
 		var a = Center(source, out var from);
 		var b = Center(target, out var to);
+		// Undo the selected reflection on the centered targets before fitting.
+		for (int i = 0; i < b.Length; i++) b[i] = state.Reflect(b[i]);
 		double[,] n = new double[4,4];
 		double energy = 0;
 		for (int i = 0; i < a.Length; i++)
@@ -92,7 +111,7 @@ internal static class ReferenceAlignment
 		if (!(scale > 0) || !double.IsFinite(scale)) throw new ArgumentException("Check landmark correspondence.");
 		double residual = 0;
 		for (int i = 0; i < a.Length; i++) residual += (rotation.Rotate(a[i]) * scale - b[i]).LengthSquared;
-		return (state with { Rotation = rotation, Scale = scale, Position = to - rotation.Rotate(from) * scale,
+		return (state with { Rotation = rotation, Scale = scale, Position = to - state.Reflect(rotation.Rotate(from)) * scale,
 			Calibrated = true, Locked = true }, Math.Sqrt(residual / a.Length));
 	}
 }

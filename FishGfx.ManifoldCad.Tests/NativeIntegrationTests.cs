@@ -38,6 +38,79 @@ public sealed class NativeIntegrationTests
 	}
 
 	[Fact]
+	public async Task FailedStepExportKeepsPreviousDestination()
+	{
+		using var doc = await CadDocument.CreateAsync(TestContext.Current.CancellationToken);
+		var directory = Directory.CreateTempSubdirectory("fgcad-export-");
+		try
+		{
+			var path = Path.Combine(directory.FullName, "existing.step");
+			File.WriteAllText(path, "existing");
+			await Assert.ThrowsAsync<CadKernelException>(() => doc.ExportStepAsync(path, TestContext.Current.CancellationToken));
+			await Assert.ThrowsAsync<CadKernelException>(() => doc.ExportGasStepAsync(path, TestContext.Current.CancellationToken));
+			Assert.Equal("existing", File.ReadAllText(path));
+			Assert.Single(directory.GetFiles());
+		}
+		finally { directory.Delete(true); }
+	}
+
+	[Fact]
+	public async Task EvaluationReusesOnlyMatchingPlansWithCurrentRevision()
+	{
+		var token = TestContext.Current.CancellationToken;
+		var (project, _, runner) = RunnerGraphTests.CreateProject();
+		using var doc = await CadDocument.CreateAsync(token);
+		var first = await project.EvaluateRunnerAsync(doc, runner, token);
+		Assert.True(first.Success);
+		runner.CommitEdit();
+		var next = await project.EvaluateRunnerAsync(doc, runner, token);
+		Assert.Same(first.Chain, next.Chain);
+		Assert.Equal(runner.EditRevision, next.EditRevision);
+		Assert.NotEqual(first.EditRevision, next.EditRevision);
+
+		var straight = runner.Graph.Nodes.First(n => n.DefinitionId == RunnerNodes.Straight);
+		straight.Properties["length"] = "142";
+		var changed = await project.EvaluateRunnerAsync(doc, runner, token);
+		Assert.True(changed.Success);
+		Assert.Equal(next.EditRevision, changed.EditRevision);
+		Assert.NotEqual(first.Chain.LengthMillimetres, changed.Chain.LengthMillimetres);
+		straight.Properties["length"] = "-1";
+		Assert.False((await project.EvaluateRunnerAsync(doc, runner, token)).Success);
+	}
+
+	[Fact]
+	public async Task DraftWithStoredGasGeometryRebuildsBeforeExport()
+	{
+		var token = TestContext.Current.CancellationToken;
+		var (project, _, runner) = RunnerGraphTests.CreateProject();
+		var directory = Directory.CreateTempSubdirectory("fgcad-draft-");
+		try
+		{
+			using var doc = await CadDocument.CreateAsync(token);
+			HeadlessCfdExport.RebuildPublishedGasGeometry(doc, project);
+			string model = Path.Combine(directory.FullName, "model.xbf");
+			string archive = Path.Combine(directory.FullName, "draft.fgcad");
+			await doc.SaveXcafAsync(model, token);
+			var straight = runner.Graph.Nodes.First(n => n.DefinitionId == RunnerNodes.Straight);
+			straight.Properties["length"] = "137";
+			runner.CommitEdit();
+			CadProjectArchive.Save(archive, project, File.ReadAllBytes(model), true);
+			Assert.Throws<ArgumentException>(() => HeadlessCfdExport.Export(archive, archive));
+			var package = CadProjectArchive.Load(archive);
+			Assert.False(package.ExactGeometryFresh);
+			using var loaded = await CadDocument.CreateAsync(token);
+			await loaded.LoadXcafAsync(model, token);
+			var before = await loaded.ExportGasPackageAsync(Path.Combine(directory.FullName, "before.fggas"), token);
+			var after = HeadlessCfdExport.ExportLoaded(loaded, package,
+				Path.Combine(directory.FullName, "after.fggas"), out bool reused);
+			Assert.False(reused);
+			Assert.True(Assert.Single(package.Project.Runners).ExactBuild.IsCurrent);
+			Assert.NotEqual(before.GeometryStepHash, after.GeometryStepHash);
+		}
+		finally { directory.Delete(true); }
+	}
+
+	[Fact]
 	public async Task StandaloneRunnerGasPackageIsDeterministicAndSurvivesXcafReload()
 	{
 		CancellationToken cancellationToken = TestContext.Current.CancellationToken;

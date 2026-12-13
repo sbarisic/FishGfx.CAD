@@ -1,6 +1,9 @@
+using System.Runtime.InteropServices;
 using System.Collections.Concurrent;
 
 namespace FishGfx.Cad;
+
+public readonly record struct TurboFitPlacement(CadFrame Inlet,CadFrame Compressor,CadPoint3 RodStart,CadPoint3 RodEnd);
 
 public sealed class CadKernelException : Exception
 {
@@ -15,10 +18,23 @@ public sealed class CadKernelException : Exception
 
 public readonly record struct CadRevisioned<T>(long Revision, T Value);
 
+public sealed record FlangeFinish(double Radius, double Clearance, double AddedVolume, int Port,
+	string LimitingFeature, CadPoint3 Nearest, CadTessellation Mesh)
+{
+	internal CadDocument Owner { get; init; }
+	internal ulong Generation { get; init; }
+}
+
 public sealed class CadDocument : IAsyncDisposable, IDisposable
 {
 	private readonly BlockingCollection<Action> queue = new();
 	private readonly Thread worker;
+	// Native curve evaluation is a pure function of the planned profiles, frame
+	// and feature specifications. Keep only the last successful chain per runner
+	// on the document worker. Native solid reuse still checks source topology.
+	private sealed record EvaluatedPlan(CadFrame Frame, RunnerSectionProfile Profile,
+		RunnerFeatureSpec[] Features, RunnerFeatureChain Chain);
+	private readonly Dictionary<Guid, EvaluatedPlan> evaluatedPlans = new();
 	private CadDocumentSafeHandle handle;
 	private long revision;
 	private bool disposed;
@@ -132,6 +148,25 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 				Array.AsReadOnly(result)
 			);
 		}, cancellationToken);
+	}
+
+	internal Task<double> CommonVolumeAsync(Guid first, Guid second, CancellationToken token)
+	{
+		return InvokeAsync(() =>
+		{
+			Check(NativeMethods.DocumentCommonVolume(handle, first.ToString("D"), second.ToString("D"), out var volume),
+				"Check solid interference");
+			return volume;
+		}, token);
+	}
+
+	internal Task<GeometryMeasurement> MeasureGeometryAsync(Guid id, CancellationToken token)
+	{
+		return InvokeAsync(() =>
+		{
+			Check(NativeMethods.DocumentMeasureGeometry(handle, id.ToString("D"), out var result), "Measure exact geometry");
+			return result;
+		}, token);
 	}
 
 	public Task<CadRevisioned<CadBuildMetrics>> GetBuildMetricsAsync(
@@ -252,8 +287,7 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 		{
 			throw new ArgumentException("Only a valid evaluation of the selected runner can be built.", nameof(evaluation));
 		}
-		if (evaluation.GenerationStamp.OwnerKind == CadGenerationOwnerKind.Runner
-			&& evaluation.EditRevision != runner.EditRevision)
+		if (evaluation.EditRevision != runner.EditRevision)
 		{
 			throw new InvalidOperationException("A stale runner evaluation cannot replace current exact geometry.");
 		}
@@ -275,8 +309,7 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 
 		return MutateAsync(() =>
 		{
-			if (evaluation.GenerationStamp.OwnerKind == CadGenerationOwnerKind.Runner
-				&& runner.EditRevision != expectedEditRevision)
+			if (runner.EditRevision != expectedEditRevision)
 			{
 				throw new InvalidOperationException("A stale runner evaluation cannot replace current exact geometry.");
 			}
@@ -373,6 +406,22 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 
 	private RunnerEvaluationResult EvaluatePlan(CadRunner runner, RunnerGraphPlan plan)
 	{
+		RunnerEvaluationResult Success(RunnerFeatureChain chain) => new()
+		{
+			RunnerId = runner.Id,
+			OutputNodeId = plan.OutputNodeId,
+			EditRevision = plan.EditRevision,
+			GenerationStamp = plan.GenerationStamp,
+			Chain = chain,
+			Diagnostics = Array.Empty<CadDiagnostic>(),
+		};
+
+		if (evaluatedPlans.TryGetValue(runner.Id, out var cached)
+			&& cached.Chain.StartMateId == runner.StartMateId
+			&& cached.Frame == plan.StartFrame && cached.Profile == plan.StartProfile
+			&& cached.Features.SequenceEqual(plan.Features))
+			return Success(cached.Chain);
+
 		NativeRunnerFeatureSpec[] specifications = plan.Features
 			.Select(NativeRunnerFeatureSpec.FromManaged)
 			.ToArray();
@@ -447,23 +496,17 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 			activeProfile,
 			features.AsReadOnly()
 		);
-		return new RunnerEvaluationResult
-		{
-			RunnerId = runner.Id,
-			OutputNodeId = plan.OutputNodeId,
-			EditRevision = plan.EditRevision,
-			GenerationStamp = plan.GenerationStamp,
-			Chain = chain,
-			Diagnostics = Array.Empty<CadDiagnostic>(),
-		};
+		evaluatedPlans[runner.Id] = new(plan.StartFrame, plan.StartProfile, plan.Features.ToArray(), chain);
+		return Success(chain);
 	}
 
 	public Task<long> RemoveRunnerAsync(Guid runnerId, CancellationToken cancellationToken = default)
 	{
-		return MutateAsync(() => Check(
-			NativeMethods.DocumentRemoveRunner(handle, runnerId.ToString("D")),
-			"Remove exact runner"
-		), cancellationToken);
+		return MutateAsync(() =>
+		{
+			Check(NativeMethods.DocumentRemoveRunner(handle, runnerId.ToString("D")), "Remove exact runner");
+			evaluatedPlans.Remove(runnerId);
+		}, cancellationToken);
 	}
 
 	public Task<long> RenameRunnerAsync(CadRunner runner, CancellationToken cancellationToken = default)
@@ -475,11 +518,60 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 		), cancellationToken);
 	}
 
+	internal Task<long> BuildMembersAsync(CadCollectorSystem system,
+		IReadOnlyDictionary<Guid, CadRunner> runners,
+		IReadOnlyDictionary<Guid, RunnerEvaluationResult> evaluations, uint workers, CancellationToken token)
+	{
+		var stamp = system.GenerationStamp;
+		var members = system.Inlets.Select(i => runners[i.Binding.RunnerId]).ToArray();
+		var features = members.SelectMany(r => evaluations[r.Id].Chain.Features)
+			.Select(NativeRunnerFeature.FromManaged).ToArray();
+		return MutateAsync(() =>
+		{
+			if (system.GenerationStamp != stamp || members.Any(r =>
+				!evaluations[r.Id].Success || evaluations[r.Id].RunnerId != r.Id ||
+				evaluations[r.Id].GenerationStamp != stamp || evaluations[r.Id].EditRevision != r.EditRevision))
+				throw new InvalidOperationException("Stale or invalid collector member evaluation.");
+			var jobs = new NativeMemberJob[members.Length];
+			try
+			{
+				for (int i = 0; i < members.Length; i++)
+				{
+					var runner = members[i];
+					jobs[i].Id = Marshal.StringToCoTaskMemUTF8(runner.Id.ToString("D"));
+					jobs[i].Name = Marshal.StringToCoTaskMemUTF8(runner.Name);
+					jobs[i].FeatureCount = (nuint)evaluations[runner.Id].Chain.Features.Count;
+				}
+				unsafe
+				{
+					fixed (NativeMemberJob* batch = jobs)
+					fixed (NativeRunnerFeature* data = features)
+						Check(NativeMethods.DocumentBuildMembers(handle, batch, (nuint)jobs.Length,
+							data, (nuint)features.Length, workers), "Build independent collector members");
+				}
+			}
+			finally
+			{
+				foreach (var job in jobs)
+				{
+					Marshal.FreeCoTaskMem(job.Name);
+					Marshal.FreeCoTaskMem(job.Id);
+				}
+			}
+		}, token);
+	}
+
 	public Task<long> BuildCollectorSystemAsync(
 		CadCollectorSystem system,
 		IReadOnlyDictionary<Guid, RunnerEvaluationResult> memberEvaluations,
 		CancellationToken cancellationToken = default
 	)
+	{
+		return BuildCollectorCoreAsync(system, memberEvaluations, CollectorAssembly.Boolean, cancellationToken);
+	}
+
+	internal Task<long> BuildCollectorCoreAsync(CadCollectorSystem system,
+		IReadOnlyDictionary<Guid, RunnerEvaluationResult> memberEvaluations, CollectorAssembly mode, CancellationToken cancellationToken)
 	{
 		ArgumentNullException.ThrowIfNull(system);
 		ArgumentNullException.ThrowIfNull(memberEvaluations);
@@ -489,6 +581,7 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 		}
 		long expectedRevision = system.GenerationRevision;
 		NativeCollectorSystemSpec specification = NativeCollectorSystemSpec.FromManaged(system);
+		specification.AssemblyMode = (uint)mode;
 		NativeCollectorInlet[] inlets = system.Inlets.Select(inlet =>
 		{
 			if (inlet.Binding == null
@@ -617,6 +710,10 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 		), cancellationToken);
 	}
 
+	internal Task<long> UnbindMateSelectorAsync(Guid id) =>
+		MutateAsync(() => Check(NativeMethods.DocumentUnbindTopologySelector(handle, id.ToString("D")),
+			"Remove OCAF topology selector"), CancellationToken.None);
+
 	public Task<long> BindMateSelectorAsync(CadMate mate, CancellationToken cancellationToken = default)
 	{
 		ArgumentNullException.ThrowIfNull(mate);
@@ -714,38 +811,101 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 
 	public Task<long> LoadXcafAsync(string path, CancellationToken cancellationToken = default)
 	{
-		return MutateAsync(() => Check(
-			NativeMethods.DocumentLoadXcaf(handle, Path.GetFullPath(path)),
-			"Load XCAF document"
-		), cancellationToken);
+		return MutateAsync(() =>
+		{
+			Check(NativeMethods.DocumentLoadXcaf(handle, Path.GetFullPath(path)), "Load XCAF document");
+			evaluatedPlans.Clear();
+		}, cancellationToken);
+	}
+
+	public Task<FlangeFinish> FinishFlangeAsync(ManifoldProject project, CancellationToken token = default)
+	{
+		var part = project.Parts.Count == 1 ? project.Parts[0] :
+			throw new InvalidOperationException("Flange fillets require exactly one imported flange.");
+		var centers = project.Runners.Select(runner =>
+		{
+			var mate = project.Mates.Single(m => m.Id == runner.StartMateId);
+			if (!mate.IsResolved || mate.PartId != part.Id || !mate.LocalFrame.HasValue)
+				throw new InvalidOperationException($"Resolve the flange connection for {runner.Name}.");
+			return new NativePoint3(part.Transform.TransformPoint(mate.LocalFrame.Value.Origin));
+		}).ToArray();
+		return InvokeAsync(() =>
+		{
+			Check(NativeMethods.DocumentFinishFlange(handle, centers, centers.Length, out var result, out var mesh),
+				"Build flange fillets");
+			using CadTessellationSafeHandle tessellation = new(mesh);
+			return new FlangeFinish(result.Radius, result.Clearance, result.AddedVolume, result.Port,
+				result.Feature switch { 0 => "outer edge", 1 => "window", 2 => "bolt pad", _ => "adjacent blend" },
+				result.Nearest.ToManaged(), CopyTessellation(tessellation)) { Owner = this, Generation = result.Generation };
+		}, token);
+	}
+
+	public Task ExportManifoldStepAsync(string path, ManifoldProject project, FlangeFinish finish, CancellationToken token = default)
+	{
+		if (!project.FlangeFillets) return ExportStepAsync(path, token);
+		if (finish?.Owner != this || !project.Runners.All(r => r.ExactBuild.IsCurrent) ||
+			!project.CollectorSystems.All(c => c.ExactBuild.IsCurrent))
+			throw new InvalidOperationException("Rebuild and review flange fillets before exporting.");
+		return ExportStepFileAsync(path, false, token, finish.Generation);
 	}
 
 	public Task ExportStepAsync(string path, CancellationToken cancellationToken = default)
-	{
-		return InvokeAsync(() =>
-		{
-			Check(NativeMethods.DocumentExportStep(handle, Path.GetFullPath(path)), "Export STEP AP242");
-			return true;
-		}, cancellationToken);
-	}
+		=> ExportStepFileAsync(path, false, cancellationToken);
 
 	public Task ExportGasStepAsync(string path, CancellationToken cancellationToken = default)
+		=> ExportStepFileAsync(path, true, cancellationToken);
+
+	public Task ExportTurboFitAsync(string path, ManifoldProject project, FlangeFinish finish,
+		IReadOnlyList<TurboFitPlacement> placements, CancellationToken token=default)
+	{
+		if(placements.Count==0 || !project.Runners.All(r=>r.ExactBuild.IsCurrent) ||
+			!project.CollectorSystems.All(c=>c.ExactBuild.IsCurrent) || project.FlangeFillets && finish?.Owner!=this)
+			throw new InvalidOperationException("Enable a G25 turbo and rebuild before exporting the fit study.");
+		var poses=placements.Select(p=>new NativeTurboPlacement(new(p.Inlet),new(p.Compressor),new(p.RodStart),new(p.RodEnd))).ToArray();
+		return ExportStepFileAsync(path,false,token,project.FlangeFillets?finish.Generation:null,poses);
+	}
+
+	private Task ExportStepFileAsync(string path, bool gas, CancellationToken token, ulong? finish = null,
+		NativeTurboPlacement[] poses=null)
 	{
 		return InvokeAsync(() =>
 		{
-			Check(
-				NativeMethods.DocumentExportGasStep(handle, Path.GetFullPath(path)),
-				"Export gas STEP AP242");
-			return true;
-		}, cancellationToken);
+			string destination = Path.GetFullPath(path);
+			string temporary = Path.Combine(Path.GetDirectoryName(destination), $".{Guid.NewGuid():N}.step");
+			try
+			{
+				Check(poses!=null ? NativeMethods.DocumentExportTurboFit(handle,finish??0,poses,poses.Length,
+					Path.Combine(AppContext.BaseDirectory,"TurboAssets"),temporary)
+					: gas ? NativeMethods.DocumentExportGasStep(handle, temporary)
+					: finish.HasValue ? NativeMethods.DocumentExportFinishedStep(handle, finish.Value, temporary)
+					: NativeMethods.DocumentExportStep(handle, temporary), "Export STEP AP242");
+				using (var stream = File.OpenRead(temporary))
+				{
+					Span<byte> trailer = stackalloc byte[64];
+					if (stream.Length < trailer.Length) throw new InvalidDataException("Empty STEP output.");
+					stream.Seek(-trailer.Length, SeekOrigin.End);
+					stream.ReadExactly(trailer);
+					if (trailer.IndexOf("END-ISO-10303-21;"u8) < 0) throw new InvalidDataException("Incomplete STEP output.");
+				}
+				token.ThrowIfCancellationRequested();
+				File.Move(temporary, destination, true);
+				return true;
+			}
+			finally { File.Delete(temporary); }
+		}, token);
 	}
 
 	public Task<CadGasPackageInfo> ExportGasPackageAsync(
-		string path,
-		CancellationToken cancellationToken = default)
+		string path, CancellationToken cancellationToken = default)
+		=> ExportGasPackageAsync(path, null, cancellationToken);
+
+	internal Task<CadGasPackageInfo> ExportGasPackageAsync(
+		string path, Action<string> validate, CancellationToken cancellationToken)
 	{
 		return InvokeAsync(() =>
 		{
+			string manifest = CopyGasManifestJson();
+			validate?.Invoke(manifest);
 			string fullPath = Path.GetFullPath(path);
 			string directory = Path.GetDirectoryName(fullPath)
 				?? throw new ArgumentException("The package path has no parent directory.", nameof(path));
@@ -758,7 +918,6 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 				Check(
 					NativeMethods.DocumentExportGasStep(handle, stepPath),
 					"Export gas STEP AP242");
-				string manifest = CopyGasManifestJson();
 				return CadGasPackageWriter.Write(fullPath, stepPath, manifest);
 			}
 			finally
@@ -768,23 +927,10 @@ public sealed class CadDocument : IAsyncDisposable, IDisposable
 		}, cancellationToken);
 	}
 
-	private unsafe string CopyGasManifestJson()
+	private string CopyGasManifestJson()
 	{
-		Check(
-			NativeMethods.DocumentGetGasManifestJsonSize(handle, out nuint byteCount),
-			"Get gas package manifest size");
-		if (byteCount == 0 || byteCount > int.MaxValue)
-		{
-			throw new CadKernelException("Get gas package manifest", "The native manifest size is invalid.");
-		}
-		byte[] buffer = new byte[(int)byteCount];
-		fixed (byte* destination = buffer)
-		{
-			Check(
-				NativeMethods.DocumentCopyGasManifestJson(handle, destination, byteCount),
-				"Copy gas package manifest");
-		}
-		return System.Text.Encoding.UTF8.GetString(buffer, 0, buffer.Length - 1);
+		Check(NativeMethods.DocumentGasManifest(handle, out nint json), "Read gas package manifest");
+		return Marshal.PtrToStringUTF8(json) ?? throw new InvalidDataException("Missing gas manifest.");
 	}
 
 	public void Dispose()

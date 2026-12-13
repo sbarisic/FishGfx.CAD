@@ -94,7 +94,7 @@ internal sealed partial class CadViewport : IDisposable
 		focus = ToVector(view.CameraTarget);
 		distance = (float)Math.Clamp(view.CameraDistance, 1, 100000);
 		yaw = (float)view.YawDegrees;
-		pitch = Math.Clamp((float)view.PitchDegrees, -89, 89);
+		pitch = Math.Clamp((float)view.PitchDegrees, -90, 90);
 		orthographic = view.Orthographic;
 	}
 
@@ -108,6 +108,19 @@ internal sealed partial class CadViewport : IDisposable
 		mates.Clear();
 		mateCandidates.Clear();
 		ports.Clear();
+		paths.Clear();
+		PruneClearance();
+		ResetTubes();
+		guideCount = 0;
+		CurveHover = null;
+		LiveCurve = null;
+		cachedCompact = null;
+		cachedMembers = null;
+		replacedRunners.Clear();
+		compactMesh?.Dispose();
+		compactMesh = null;
+		compactPrefixes?.Dispose();
+		compactPrefixes = null;
 		collectorGlyphs.Clear();
 		collectorDraftCurves.Clear();
 		ClearCollectorDraftMeshes();
@@ -246,7 +259,8 @@ internal sealed partial class CadViewport : IDisposable
 		return pickingRayDebugEnabled;
 	}
 
-	internal void AddOrReplace(Guid? partId, Guid? runnerId, CadTessellation tessellation, bool runner, bool stale = false)
+	internal void AddOrReplace(Guid? partId, Guid? runnerId, CadTessellation tessellation, bool runner, bool stale = false,
+		CadTriangleBvh picking = null)
 	{
 		SceneItem existing = items.FirstOrDefault(item => item.PartId == partId
 			&& item.RunnerId == runnerId && item.IsRunner == runner);
@@ -258,18 +272,28 @@ internal sealed partial class CadViewport : IDisposable
 		}
 		existing?.Dispose();
 		items.Remove(existing);
+		var mesh = MetalMesh(tessellation, runner ? RunnerColor(runnerId, stale) : new Color(130, 145, 160));
+		items.Add(new SceneItem(graphics, partId, runnerId, runner, stale, tessellation, mesh, picking));
+	}
+
+	private Mesh3D finishMesh;
+	internal void SetFinish(CadTessellation value)
+	{
+		finishMesh?.Dispose();
+		finishMesh = value == null ? null : MetalMesh(value, new Color(159, 170, 182));
+	}
+
+	private Mesh3D MetalMesh(CadTessellation tessellation, Color baseColor)
+	{
 		Mesh3D mesh = graphics.CreateMesh3D(BufferUsage.Dynamic);
 		Vector3[] positions = tessellation.Vertices.Select(vertex => new Vector3(vertex.X, vertex.Y, vertex.Z)).ToArray();
 		Vector3[] normals = tessellation.Vertices.Select(vertex => new Vector3(vertex.NormalX, vertex.NormalY, vertex.NormalZ)).ToArray();
-		Color baseColor = runner
-			? RunnerColor(runnerId, stale)
-			: new Color(130, 145, 160);
 		Color[] colors = normals.Select(normal => Shade(baseColor, normal)).ToArray();
 		mesh.SetVertices(positions);
 		mesh.SetNormals(normals);
 		mesh.SetColors(colors);
 		mesh.SetElements(tessellation.Indices);
-		items.Add(new SceneItem(graphics, partId, runnerId, runner, stale, tessellation, mesh));
+		return mesh;
 	}
 
 	internal void SetActiveRunner(Guid? runnerId)
@@ -414,14 +438,14 @@ internal sealed partial class CadViewport : IDisposable
 		}
 	}
 
-	internal void Update(CadRect bounds, InputManager input, Vector2 mouse, float deltaTime, bool blocked = false)
+	internal void Update(CadRect bounds, InputManager input, Vector2 mouse, float deltaTime, bool blocked = false, bool orbit = false)
 	{
 		Vector2 delta = mouse - previousMouse;
 		previousMouse = mouse;
 		bool inside = !blocked && bounds.Contains(mouse);
 		ConfigureCamera(Math.Max(1, (int)bounds.Width), Math.Max(1, (int)bounds.Height));
 		if (Reference != null && (scrollDelta != 0 || input.IsMouseButtonDown(MouseButton.Left)
-			|| input.IsMouseButtonDown(MouseButton.Right) || input.IsMouseButtonDown(MouseButton.Middle)))
+			|| orbit || input.IsMouseButtonDown(MouseButton.Middle)))
 			Reference.Motion();
 		UpdateIm3d(bounds, input, mouse, deltaTime, inside);
 
@@ -440,7 +464,7 @@ internal sealed partial class CadViewport : IDisposable
 			return;
 		}
 
-		if (!im3dInteraction.OwnsPointer && input.IsMouseButtonDown(MouseButton.Right))
+		if (orbit && im3dInteraction.ActiveId == Im3dInteraction.InvalidId && !activeBezierHandle.HasValue)
 		{
 			yaw -= delta.X * 0.35f;
 			pitch = Math.Clamp(pitch + delta.Y * 0.35f, -89, 89);
@@ -558,18 +582,19 @@ internal sealed partial class CadViewport : IDisposable
 	{
 		if (stale)
 			return new Color(140, 80, 45, 115);
-		return runnerId == activeRunnerId ? new Color(220, 132, 55) : new Color(142, 102, 72);
+		return runnerId == activeRunnerId || runnerId==HoverRunner ? new Color(220, 132, 55) : new Color(142, 102, 72);
 	}
 
 	internal void SetView(CadStandardView view)
 	{
 		(yaw, pitch) = view switch
 		{
-			CadStandardView.Top => (0, 89.9f),
-			CadStandardView.Bottom => (0, -89.9f),
+			CadStandardView.Top => (0, 90f),
+			CadStandardView.Bottom => (0, -90f),
 			CadStandardView.Front => (0, 0),
 			CadStandardView.Back => (180, 0),
 			CadStandardView.Left => (-90, 0),
+			CadStandardView.Isometric => (45,35.26439f),
 			CadStandardView.Right => (90, 0),
 			_ => (yaw, pitch),
 		};

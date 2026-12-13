@@ -17,6 +17,7 @@ internal sealed class ConstructionController
 	internal readonly List<Guid> Selected = new();
 	internal CollectorSystemTransaction Transaction;
 	internal CadCollectorSystem Collector;
+	internal TurboOverlayState CollectorTurbo;
 	internal CollectorLayoutPreset Layout = CollectorLayoutPreset.Radial;
 	internal string Measurement;
 	internal bool Warning;
@@ -28,15 +29,19 @@ internal sealed class ConstructionController
 	private int plane;
 	private CadPoint3 anchor;
 	private double axial;
-	internal bool Active => Draft != null || Selected.Count != 0;
+	internal AutoRouteSession Routing;
+	internal bool Active => Routing != null || Draft != null || Selected.Count != 0;
 
 	internal void Reset()
 	{
+		Routing?.Invalidate();
+		Routing = null;
 		Draft = null;
 		Hover = null;
 		Ends.Clear();
 		Selected.Clear();
 		Collector = null;
+		CollectorTurbo=null;
 		Transaction = null;
 		Measurement = null;
 		Warning = adjusting = false;

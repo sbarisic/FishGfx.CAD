@@ -61,7 +61,7 @@ internal sealed partial class ManifoldCadApplication
 			var mouse = new Vector2(sample.X, window.Height - sample.Y);
 			if (viewport.PickScan(bounds,mouse,out var point))
 			{
-				var world = currentScan.State.Position + currentScan.State.Rotation.Rotate(point) * currentScan.State.Scale;
+				var world = currentScan.State.ToWorld(point);
 				var projected = viewport.Project(world);
 				if (Vector2.Distance(new(projected.X,projected.Y),mouse) > 2)
 					throw new InvalidOperationException($"Scan hit projected to {projected} instead of {mouse}.");
@@ -85,8 +85,27 @@ internal sealed partial class ManifoldCadApplication
 		if (currentScan.State.Visible) throw new InvalidOperationException("Failed to hide scan.");
 		ScanCommand("Visible");
 		ScanCommand("Lock");
-		ScanCommand("Move");
 		var saved = currentScan.State with { };
+		ScanCommand("Flip X");
+		if (!currentScan.State.FlipX || currentScan.State.Position != saved.Position || !viewport.EditingScan)
+			throw new InvalidOperationException("Scan reflection moved the center or failed to start a preview.");
+		PumpScan();
+		ui.BeginFrame();
+		ui.Update(0,0,false);
+		Render(0,0,"artifacts/reference-flip-x.png");
+		ScanCommand("Cancel");
+		if (currentScan.State != saved) throw new InvalidOperationException("Scan reflection rollback failed.");
+		ScanCommand("Move");
+		ScanCommand("Flip X");
+		ScanCommand("Apply");
+		if (!project.View.Reference.FlipX || !currentScan.State.Locked)
+			throw new InvalidOperationException("Scan reflection did not apply.");
+		ScanCommand("Lock");
+		ScanCommand("Flip X");
+		ScanCommand("Apply");
+		ScanCommand("Lock");
+		if (currentScan.State != saved) throw new InvalidOperationException("Double reflection changed placement.");
+		ScanCommand("Move");
 		ScanField(1, 200);
 		viewport.Update(bounds, input, Vector2.Zero, 0, true);
 		PumpScan();
@@ -116,6 +135,43 @@ internal sealed partial class ManifoldCadApplication
 	private int pickSamples;
 	private int Scenario => autoRenderedFrames / 420;
 
+	private readonly List<double> meshTimes=new();
+	private void MeasureCurveTools()
+	{
+		var s=Session();
+		int i=s.Index;
+		var span=s.Initial[i];
+		var bounds=CadLayout.Viewport(window.Width,window.Height);
+		double Median(Action action)
+		{
+			double[] times=new double[31];
+			for(int j=-4;j<times.Length;j++)
+			{
+				long start=Stopwatch.GetTimestamp();
+				action();
+				if(j>=0) times[j]=Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+			}
+			Array.Sort(times);
+			return times[times.Length/2];
+		}
+		double analysis=Median(()=>CurveAnalysis.Measure(span));
+		double snap=Median(()=>viewport.SnapToGeometry(span.D,s.Original.Id,bounds));
+		viewport.Snap.Clear();
+		viewport.SnapGuide=null;
+		double native=Median(()=>
+		{
+			if(!s.Certify(s.Current,true)) throw new InvalidOperationException("Uncertified benchmark shape.");
+		});
+		double repair=Median(()=>
+		{
+			var draft=(CubicSpan[])s.Initial.Clone();
+			draft[i]=span with { B=span.A };
+			if(!CurveFitSolver.Repair(s,draft,i,false) || !s.Certify(draft,true))
+				throw new InvalidOperationException("Benchmark repair failed.");
+		});
+		Console.WriteLine($"BENCH curve tools median ms analysis={analysis:F4} snap={snap:F4} certification={native:F4} repair={repair:F4}");
+	}
+
 	private void BeginBenchmarkFrame()
 	{
 		frameStart = Stopwatch.GetTimestamp();
@@ -143,6 +199,7 @@ internal sealed partial class ManifoldCadApplication
 			viewport.EndBezierDraft();
 			SwitchTool(BuildTool.CurveEdit);
 			ui.Inspect(true);
+			MeasureCurveTools();
 		}
 		if (autoRenderedFrames == 840)
 		{
@@ -193,6 +250,7 @@ internal sealed partial class ManifoldCadApplication
 	{
 		int i = (autoRenderedFrames - 1) % 420 - 60;
 		if (i < 0) return false;
+		if(autoRenderedFrames>1260 && viewport.MeshUpdateMs>0) meshTimes.Add(viewport.MeshUpdateMs);
 		frameTimes[i] = Stopwatch.GetElapsedTime(frameStart).TotalMilliseconds;
 		allocated += GC.GetAllocatedBytesForCurrentThread() - allocationStart;
 		if (i + 1 < frameTimes.Length) return false;
@@ -202,6 +260,12 @@ internal sealed partial class ManifoldCadApplication
 		if (Scenario == 1) Console.WriteLine($"BENCH pick={pickMs/pickSamples:F4} ms");
 		allocated = 0;
 		previewMs = 0;
+		if(Scenario==4)
+		{
+			meshTimes.Sort();
+			if(meshTimes.Count==0) throw new InvalidOperationException("No interactive mesh updates.");
+			Console.WriteLine($"BENCH tube upload median={meshTimes[meshTimes.Count/2]:F4} ms samples={meshTimes.Count}");
+		}
 		return Scenario == 4;
 	}
 
@@ -221,15 +285,28 @@ internal sealed partial class ManifoldCadApplication
 		{
 			viewport = isolated;
 			viewport.RestoreView(new() { CameraTarget = new(0,500,-system.MergeLength/2), CameraDistance = 150 });
+			// Filter entire pipe faces. Cutting triangles at one axial station
+			// leaves ragged pipe fragments around inclined inlet rims.
+			double reach = CompactCollector.Reach(system);
+			var merge = new List<uint>();
+			foreach (var face in source.Faces)
+			{
+				var triangles = source.Indices.AsSpan(face.FirstIndex,face.IndexCount);
+				bool upstream = false;
+				foreach (var j in triangles)
+					if (local[j].Z < -reach-0.01) { upstream = true; break; }
+				if (!upstream) merge.AddRange(triangles);
+			}
+			var visible = merge.ToArray();
 			void Show(bool section)
 			{
 				var indices = new List<uint>();
-				for (int i = 0; i < source.Indices.Length; i += 3)
+				for (int i = 0; i < visible.Length; i += 3)
 				{
-					var triangle = source.Indices.AsSpan(i,3);
+					var triangle = visible.AsSpan(i,3);
 					bool keep = true;
 					foreach (var j in triangle)
-						keep &= local[j].Z >= -system.MergeLength-0.01 && (!section || local[j].X <= 0.01);
+						keep &= !section || local[j].X <= 0.01;
 					if (keep) indices.AddRange(triangle);
 				}
 				if (indices.Count == 0) throw new InvalidOperationException("Missing compact merge faces.");
@@ -252,8 +329,220 @@ internal sealed partial class ManifoldCadApplication
 		finally { viewport = assembly; }
 	}
 
+	private void WaitRouteFixture()
+	{
+		var clock = Stopwatch.StartNew();
+		while (builder.Routing.Search != null)
+		{
+			if (clock.Elapsed.TotalSeconds > 45) throw new TimeoutException("Routing timed out.");
+			builder.Routing.Pump();
+			while (mainThreadActions.TryDequeue(out var action)) action();
+			Thread.Sleep(5);
+		}
+		if (builder.Routing.Answer is not { Matched:true } answer) throw new InvalidOperationException(ui.Status);
+		Console.WriteLine($"ROUTE_OK {clock.Elapsed.TotalSeconds:F2}s mode={builder.Routing.Mode} total={answer.Total:F3} spread={answer.Spread:F3}");
+	}
+
+	private void CheckRebuildInteraction()
+	{
+		var clock = Stopwatch.StartNew();
+		int frames = 0;
+		double longest = 0;
+		var id = project.Runners[0].Id;
+		RunnerAction("Select runner", project.Runners.Count - 1);
+		RunnerAction("Select runner", 0);
+		if (afterBuild == null || builder.Routing != null)
+			throw new InvalidOperationException("Runner selection was not deferred.");
+		while (HasPendingRegeneration() || afterBuild != null)
+		{
+			if (clock.Elapsed.TotalSeconds > 180) throw new TimeoutException("Rebuild did not complete.");
+			long start = Stopwatch.GetTimestamp();
+			input.BeginFrame();
+			ui.BeginFrame();
+			window.PollEvents();
+			if (window.IsCloseRequested) throw new OperationCanceledException();
+			Update(0.016f, 0, new Vector2(-1, -1), default);
+			Render(0.016f, 0);
+			if (rebuildProgress != null) frames++;
+			double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+			if (ms > 250) Console.WriteLine($"REBUILD_SLOW_FRAME stage={rebuildProgress?.Stage ?? "Opening runner"} ms={ms:F1}");
+			longest = Math.Max(longest, ms);
+			Thread.Sleep(10);
+		}
+		if (frames < 2 || builder.Routing is not { TuningOnly: true } route ||
+			route.Sources[route.Selected].Id != id)
+			throw new InvalidOperationException($"Rebuild interaction failed after {frames} frames. {ui.Status}");
+		RouteAction("Discard");
+		Console.WriteLine($"REBUILD_RESPONSIVE_OK frames={frames} maxFrameMs={longest:F1}");
+	}
+
+	private void CheckPipeResize()
+	{
+		var original=project.Runners.Select(r=>RunnerGraphJson.Serialize(r.Graph)).ToArray();
+		var seal=project.ActiveCollectorSystem.OutletFrame;
+		BeginRouting(project.ActiveCollectorSystem);
+		RouteAction("Pipe");
+		RunnerAction("Select runner",1);
+		var route=builder.Routing;
+		if (route.Page!=1) throw new InvalidOperationException("Selecting a pipe closed its dimensions.");
+		RouteInspector(route);
+		ui.EnterDimensionFixture(0,"38");
+		ui.EnterDimensionFixture(1,"1.8");
+		WaitRouteFixture();
+		// Compare actual preview vertices against the subsequently evaluated
+		// loft, including the other three pipes and any inlet reassignment.
+		using var tube = new RunnerPreviewMesh(window.Graphics);
+		var openings = new Dictionary<Guid, Vector3[]>();
+		foreach (var draft in route.Drafts)
+		{
+			tube.Begin();
+			tube.AppendRouteLoft(draft);
+			openings[draft.Mate.Id] = tube.EntryRing.ToArray().Select(v => v.Position).ToArray();
+		}
+		if (route.Drafts[1].Diameter!=38 || route.Drafts[0].Diameter!=42.4 ||
+			!project.Runners.Select(r=>RunnerGraphJson.Serialize(r.Graph)).SequenceEqual(original))
+			throw new InvalidOperationException("Pipe resize leaked out of the selected preview.");
+		ApplyRoutes();
+		WaitForRegeneration();
+		void Check(int index,double diameter,double wall)
+		{
+			var runner=project.Runners[index];
+			var section=evaluations[runner.Id].Chain.ActiveProfile;
+			var inlet=project.ActiveCollectorSystem.Inlets.Single(t=>t.Binding.RunnerId==runner.Id);
+			if (project.ActiveCollectorSystem.OutletFrame!=seal ||
+				Math.Abs(2*inlet.BranchOuterRadiusMillimetres-diameter)>1e-6 ||
+				Math.Abs(2*section.ApproximateOuterRadiusMillimetres-diameter)>1e-6 ||
+				Math.Abs(section.WallThicknessMillimetres-wall)>1e-6)
+				throw new InvalidOperationException("Pipe, inlet or seal changed after applying dimensions.");
+		}
+		foreach (var runner in project.Runners)
+		{
+			var ring = openings[runner.StartMateId];
+			var applied = viewport.PreviewMesh([evaluations[runner.Id]]);
+			if (ring.Length != PortOutline.Sides || applied.Faces[0].IndexCount != PortOutline.Sides * 6)
+				throw new InvalidOperationException("Missing route opening.");
+			for (int i = 0; i < ring.Length; i++)
+			{
+				var v = applied.Vertices[i];
+				double error = Vector3.Distance(ring[i], new(v.X, v.Y, v.Z));
+				if (error > 0.001) throw new InvalidOperationException($"{runner.Name} flange preview differs by {error:F4} mm.");
+			}
+		}
+		Console.WriteLine("ROUTE_FLANGE_PREVIEW_OK");
+		Check(1,38,1.8);
+		Check(0,42.4,2);
+		HistoryStep(false);
+		WaitForRegeneration();
+		Check(1,42.4,2);
+		BeginRouting(project.ActiveCollectorSystem);
+		RouteAction("Pipe");
+		RouteAction("Apply to all: off");
+		RouteInspector(builder.Routing);
+		ui.EnterDimensionFixture(0,"40");
+		WaitRouteFixture();
+		ApplyRoutes();
+		WaitForRegeneration();
+		for (int i=0;i<4;i++) Check(i,40,2);
+		HistoryStep(false);
+		WaitForRegeneration();
+		if (!project.Runners.Select(r=>RunnerGraphJson.Serialize(r.Graph)).SequenceEqual(original))
+			throw new InvalidOperationException("Undo did not restore original pipe profiles.");
+		Console.WriteLine("ROUTE_PIPE_RESIZE_OK");
+	}
+
 	private void ConfigureBuilderFixture()
 	{
+		if(turboArchive!=null) { CheckTurboFixture(); return; }
+		if (routeArchive != null)
+		{
+			var temp = Directory.CreateTempSubdirectory("fgcad-route-view-");
+			try
+			{
+				string file = Path.Combine(temp.FullName,"copy.fgcad");
+				File.Copy(routeArchive,file);
+				OpenProject(file);
+				if (loadingScan != null) WaitForScanFixture();
+				if (currentScan is { State.Visible:true, State.Calibrated:true })
+				{
+					var wait = Stopwatch.StartNew();
+					while (currentScan.Proximity == null && wait.Elapsed.TotalSeconds < 120) Thread.Sleep(10);
+				}
+				var sourceCollector = project.CollectorSystems.First(c => c.CompactRadial);
+				var identity = CurveEditHistory.Identity(project);
+				BeginRouting(sourceCollector);
+				var requested = sourceCollector.OutletFrame;
+				if (Environment.GetEnvironmentVariable("FGCAD_CLOSE_OUTLET") == "1")
+				{
+					double[] values = [116.277611,45.979683,121.158714,-1.193002,-89.476517,66.306521];
+					for (int i = 0; i < values.Length; i++) RouteNumber(i,values[i]);
+					requested = builder.Routing.Layout.OutletFrame;
+				}
+				if (Environment.GetEnvironmentVariable("FGCAD_KEEP_INLETS") == "1" && builder.Routing.Assign)
+					RouteAction("Swap: on");
+				double? pipeOd=null;
+				if (Environment.GetEnvironmentVariable("FGCAD_PIPE_OD") is string od)
+				{
+					pipeOd=double.Parse(od,System.Globalization.CultureInfo.InvariantCulture);
+					RouteAction("Pipe");
+					RouteAction("Apply to all: off");
+					RouteInspector(builder.Routing);
+					ui.EnterDimensionFixture(0,od);
+				}
+				if (Environment.GetEnvironmentVariable("FGCAD_EXTRA_MM") is string extra)
+				{
+					RouteAction("Length");
+					RouteAction("Prev runner");
+					RouteNumber(1,double.Parse(extra,System.Globalization.CultureInfo.InvariantCulture));
+				}
+				if (Environment.GetEnvironmentVariable("FGCAD_ARCH_MM") is string height)
+				{
+					RouteAction("Length");
+					RouteAction("Prev runner");
+					RouteNumber(2,double.Parse(height,System.Globalization.CultureInfo.InvariantCulture));
+				}
+				WaitRouteFixture();
+				if (Environment.GetEnvironmentVariable("FGCAD_MATCH_LONGEST") == "1")
+				{
+					RouteAction("Match longest");
+					WaitRouteFixture();
+				}
+				foreach (var pipe in builder.Routing.Answer.Pipes)
+					Console.WriteLine($"INLET {pipe.Slot+1} length={pipe.Length:F2} radius={pipe.Radius:F2}");
+				if (requested != builder.Routing.Transaction.Collector.OutletFrame ||
+					identity != CurveEditHistory.Identity(project)) throw new InvalidOperationException("Rerouting changed the source.");
+				if (currentScan is { State.Visible:true, State.Calibrated:false } && builder.Routing.Warning == null)
+					throw new InvalidOperationException("Uncalibrated scan warning missing.");
+				if (Environment.GetEnvironmentVariable("FGCAD_ROUTE_EXPORT") == "1")
+				{
+					ApplyRoutes();
+					WaitForRegeneration();
+					RequestExactRebuild();
+					if (Environment.GetEnvironmentVariable("FGCAD_REBUILD_UI") == "1") CheckRebuildInteraction();
+					EnsureExactSnapshotCurrent();
+					string output = Path.GetFullPath("artifacts/routed.fgcad");
+					Directory.CreateDirectory(Path.GetDirectoryName(output));
+					SaveArchive(output);
+					var saved = CadProjectArchive.Load(output);
+					if (!saved.ExactGeometryFresh || saved.Project.ActiveCollectorSystem.OutletFrame != requested)
+						throw new InvalidOperationException("Saved routes changed the collector or lost the exact build.");
+					if (pipeOd.HasValue)
+					{
+						foreach (var inlet in saved.Project.ActiveCollectorSystem.Inlets)
+						{
+							var member=saved.Project.Runners.Single(r=>r.Id==inlet.Binding.RunnerId);
+							var profile=saved.Project.PlanRunner(member).Features[^1].OutputProfile;
+							if (Math.Abs(profile.ApproximateOuterRadiusMillimetres*2-pipeOd.Value)>1e-6 ||
+								Math.Abs(inlet.BranchOuterRadiusMillimetres*2-pipeOd.Value)>1e-6)
+								throw new InvalidOperationException("Saved pipe or inlet has the wrong diameter.");
+						}
+						Console.WriteLine($"ROUTE_SAVED_OD {pipeOd:F3}");
+					}
+					Console.WriteLine($"ROUTE_SAVED {output}");
+				}
+				return;
+			}
+			finally { temp.Delete(true); }
+		}
 		ImportStep(Path.GetFullPath("data/corsa_flange.step"));
 		if (project.Parts.Count != 1) throw new InvalidOperationException(ui.Status);
 		var bounds = CadLayout.Viewport(window.Width, window.Height);
@@ -269,6 +558,176 @@ internal sealed partial class ManifoldCadApplication
 				if (viewport.FindPort(bounds, new(screen.X, screen.Y)) != port)
 					throw new InvalidOperationException("Slot-end picking failed.");
 			}
+		}
+		if (autoRoute)
+		{
+			SwitchTool(BuildTool.Collector);
+			Activate("Place & Auto Route");
+			foreach (var port in ports.OrderBy(p => p.Center.X)) ToggleRoutePort(port);
+			RouteAction("Place collector");
+			var preview = builder.Routing;
+			preview.Invalidate();
+			var pose = preview.Layout.OutletFrame;
+			var samples = new List<double>();
+			for (int i = -10; i < 80; i++)
+			{
+				long start = Stopwatch.GetTimestamp();
+				preview.Layout.OutletFrame = new(pose.Origin + pose.Normal * (12*Math.Sin(i*0.1)),pose.Tangent,pose.Normal);
+				viewport.SetSelectedFrame(preview.Layout.Id,null,preview.Layout.OutletFrame);
+				viewport.ResetTubes();
+				DrawRoutePreview(preview);
+				RouteInspector(preview);
+				Render(0,0);
+				if (i >= 0) samples.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+			}
+			samples.Sort();
+			Console.WriteLine($"ROUTE_DRAG p50={samples[39]:F2} p95={samples[75]:F2} ms");
+			preview.Layout.OutletFrame = pose;
+			RouteNumber(0,78);
+			RouteNumber(1,1);
+			RouteNumber(1,0);
+			WaitRouteFixture();
+			var independent = preview.Answer;
+			RunnerAction("Select runner",3);
+			RouteAction("+25");
+			RouteAction("+5");
+			if (preview.Answer!=null || preview.Transaction!=null || preview.Intent(3).Extra!=30)
+				throw new InvalidOperationException("Length edit retained a stale proposal.");
+			StartRouting(true);
+			WaitRouteFixture();
+			double minimum=independent.Pipes[3].Length;
+			if (Math.Abs(preview.Answer.Pipes[3].Length-minimum-30)>preview.Settings.Tolerance)
+				throw new InvalidOperationException("Extra length did not use shortest as its basis.");
+			RouteAction("Final length");
+			RouteNumber(1,minimum+30);
+			WaitRouteFixture();
+			if (Math.Abs(preview.Intent(3).Extra-30)>1e-6) throw new InvalidOperationException("Final length compounded the offset.");
+			RouteAction("Reset length");
+			WaitRouteFixture();
+			if (Math.Abs(preview.Answer.Total-independent.Total)>0.001)
+				throw new InvalidOperationException("Reset length did not restore the shortest pipes.");
+			RouteAction("Targets");
+			RouteAction("Equal length");
+			WaitRouteFixture();
+			if (independent.Target != null || independent.Spread <= 2 || preview.Answer.Target == null ||
+				independent.Total >= preview.Answer.Total)
+				throw new InvalidOperationException("Shortest routing failed to shorten independent pipes.");
+			RouteAction("Shortest");
+			WaitRouteFixture();
+			if (preview.Answer.Target != null || Math.Abs(preview.Answer.Total-independent.Total) > 0.001)
+				throw new InvalidOperationException("Route mode toggle did not restore independent routing.");
+			if (project.Runners.Count != 0 || project.Mates.Count != 0 || preview.Transaction.Collector.OutletFrame.Origin.Y != 0)
+				throw new InvalidOperationException("Preview changed the project or used a stale pose.");
+			RouteAction("Turbo");
+			SetTurboNumber(1,63,false);
+			if(preview.Transaction==null || preview.Turbo?.CompressorDegrees!=63 || project.View.Turbos.Count!=0)
+				throw new InvalidOperationException("Turbo adjustment invalidated the route or escaped the preview.");
+			TurboAction("Back to route");
+			ApplyRoutes();
+			WaitForRegeneration();
+			if (project.Runners.Count != 4 || evaluations.Count != 4 || evaluations.Values.Any(e => !e.Success))
+				throw new InvalidOperationException("Route publication failed. " + ui.Status);
+			HistoryStep(false);
+			if (project.Runners.Count != 0 || project.Mates.Count != 0 || project.CollectorSystems.Count != 0)
+				throw new InvalidOperationException("Undo left a partial group.");
+			HistoryStep(true);
+			WaitForRegeneration();
+			if(TurboPlacements().Single().Settings.CompressorDegrees!=63)
+				throw new InvalidOperationException("Redo lost turbo placement.");
+			// Open the length panel on a committed collector without changing a binding.
+			var originalSlots=project.ActiveCollectorSystem.Inlets.Select(t=>t.Binding.RunnerId).ToArray();
+			var unchanged=project.Runners.Select(r=>RunnerGraphJson.Serialize(r.Graph)).ToArray();
+			RunnerAction("Select runner",3);
+			WaitRouteFixture();
+			if (builder.Routing.Page!=4 || builder.Routing.Assign || !builder.Routing.TuningOnly)
+				throw new InvalidOperationException("Runner row did not enter fixed-inlet tuning.");
+			RouteNumber(1,30);
+			WaitRouteFixture();
+			if (ArchHandle()==null) throw new InvalidOperationException("Missing crown handle.");
+			RouteAction("Apply changes");
+			WaitForRegeneration();
+			if (!originalSlots.SequenceEqual(project.ActiveCollectorSystem.Inlets.Select(t=>t.Binding.RunnerId)) ||
+				project.Runners[3].LengthIntent.Extra!=30)
+				throw new InvalidOperationException("Individual tuning changed the inlet assignment or lost the target.");
+			HistoryStep(false);
+			WaitForRegeneration();
+			if (project.Runners[3].LengthIntent.Extra!=0 ||
+				!unchanged.SequenceEqual(project.Runners.Select(r=>RunnerGraphJson.Serialize(r.Graph))))
+				throw new InvalidOperationException("Undo did not restore the full group.");
+			HistoryStep(true);
+			WaitForRegeneration();
+			if (project.Runners[3].LengthIntent.Extra!=30) throw new InvalidOperationException("Redo lost the target.");
+			HistoryStep(false);
+			WaitForRegeneration();
+			Console.WriteLine("ROUTE_TUNE_HISTORY_OK");
+			CheckPipeResize();
+			// Move the first inlet back onto the start of its final bend.
+			// The draft cannot rebuild, but the routing gizmo must still open.
+			var draftCollector = project.ActiveCollectorSystem;
+			var frame = draftCollector.OutletFrame;
+			var inlet = draftCollector.Inlets[0];
+			var tip = evaluations[inlet.Binding.RunnerId].Chain.Features[^1];
+			var displacement = tip.EntryFrame.Origin - tip.ExitFrame.Origin + frame.Tangent;
+			TransformSelection(frame.Origin + displacement,frame.ToEulerDegrees());
+			WaitForRegeneration();
+			draftCollector = project.ActiveCollectorSystem;
+			if (draftCollector.IsResolved || !evaluations.Values.Any(e => !e.Success && e.RecoveryFeatures != null))
+				throw new InvalidOperationException("Expected a recoverable invalid bend after Move.");
+			Activate("Auto Route Runners");
+			if (builder.Routing?.Layout.OutletFrame != draftCollector.OutletFrame || !builder.Routing.Before.Contains("invalid"))
+				throw new InvalidOperationException("Auto Route did not open on the moved draft. " + ui.Status);
+			RouteAction("Discard");
+			if (draftCollector.IsResolved || project.CollectorSystems.Single() != draftCollector)
+				throw new InvalidOperationException("Discard changed the invalid draft.");
+			BeginRouting(draftCollector);
+			RouteNumber(0,frame.Origin.X);
+			RouteNumber(1,frame.Origin.Y);
+			RouteNumber(2,frame.Origin.Z);
+			WaitRouteFixture();
+			ApplyRoutes();
+			WaitForRegeneration();
+			if (!project.ActiveCollectorSystem.IsResolved || runnerBuildErrors.Count != 0)
+				throw new InvalidOperationException("Routing failed to repair the moved collector. " + ui.Status);
+			Console.WriteLine("ROUTE_DRAFT_RECOVERY_OK");
+			BeginRouting(project.ActiveCollectorSystem);
+			WaitRouteFixture();
+			var fixedSeal = builder.Routing.Layout.OutletFrame;
+			RouteAction("Merge");
+			RouteAction("Short + angled");
+			RouteAction("Auto + parallel");
+			RouteNumber(0,58);
+			RouteNumber(1,20);
+			WaitRouteFixture();
+			var angled = builder.Routing.Transaction.Collector;
+			if (angled.OutletFrame != fixedSeal || angled.MergeLength != 58 ||
+				Math.Abs(CompactCollector.EntryDegrees(angled)-20) > 1e-6 ||
+				CompactCollector.EntryDegrees(project.ActiveCollectorSystem) != 0)
+				throw new InvalidOperationException("Angled routing changed the seal or original collector.");
+			var view = new ManifoldViewState();
+			viewport.CaptureView(view);
+			viewport.ResetTubes();
+			DrawRoutePreview(builder.Routing);
+			RouteInspector(builder.Routing);
+			viewport.FrameCurve(fixedSeal.Origin - fixedSeal.Tangent*35,50);
+			viewport.SetOrbit(50,22,true);
+			Render(0,0,"artifacts/route-merge.png");
+			viewport.SetOrbit(90,0,true);
+			Render(0,0,"artifacts/route-side.png");
+			viewport.RestoreView(view);
+			RouteAction("Targets");
+			if (Environment.GetEnvironmentVariable("FGCAD_ROUTE_EXPORT") == "1")
+			{
+				ApplyRoutes();
+				WaitForRegeneration();
+				RequestExactRebuild();
+				EnsureExactSnapshotCurrent();
+				CaptureCompactViews(project.ActiveCollectorSystem);
+				BeginRouting(project.ActiveCollectorSystem);
+				RouteAction("Merge");
+				WaitRouteFixture();
+			}
+			viewport.SetOrbit(50,22,true);
+			return;
 		}
 		if (autoDraw)
 		{
@@ -406,9 +865,24 @@ internal sealed partial class ManifoldCadApplication
 			if (project.ActiveCollectorSystem.OutletFrame != target || runnerBuildErrors.Count > 0)
 				throw new InvalidOperationException("Moving the collector lost a connected runner.");
 		}
+		// A second request and an immediate save must join the same native generation.
+		long beforeBuild = document.Revision;
+		RequestExactRebuild();
+		RequestExactRebuild();
 		EnsureExactSnapshotCurrent();
+		// Begin, four members (one batch when enabled), assembly and commit.
+		long mutations = ExactGeneration.Workers > 1 ? 4 : 7;
+		if (document.Revision - beforeBuild != mutations)
+			throw new InvalidOperationException("Identical collector rebuild requests were not coalesced.");
 		if (project.ActiveCollectorSystem?.IsResolved != true) throw new InvalidOperationException(ui.Status);
 		viewport.Fit();
+		var firstRunner=project.Runners[0].Id;
+		double common=document.CommonVolumeAsync(firstRunner,project.Runners[1].Id,CancellationToken.None).GetAwaiter().GetResult();
+		double volume=document.CommonVolumeAsync(firstRunner,firstRunner,CancellationToken.None).GetAwaiter().GetResult();
+		Console.WriteLine($"INTERFERENCE_CHECK Corsa runners 1/2 common={common:F6} mm3 first={volume:F3} mm3");
+		if (!(common>0 && common<volume))
+			throw new InvalidOperationException("Invalid solid interference volume.");
+		if(autoTurbo) { CheckTurboFixture(); return; }
 		CaptureCompactViews(project.ActiveCollectorSystem);
 		string root = Path.GetFullPath("artifacts/builder");
 		Directory.CreateDirectory(root);
@@ -428,7 +902,8 @@ internal sealed partial class ManifoldCadApplication
 				throw new InvalidOperationException("Lost reference view on reopen.");
 		}
 		if (ui.Error || !CanExportProject(project, evaluations, runnerBuildErrors)) throw new InvalidOperationException(ui.Status);
-		document.ExportStepAsync(Path.Combine(root, "manifold.step")).GetAwaiter().GetResult();
+		if (project.FlangeFillets) EnsureFinishedMetal();
+		document.ExportManifoldStepAsync(Path.Combine(root, "manifold.step"),project,finish).GetAwaiter().GetResult();
 		document.ExportGasStepAsync(Path.Combine(root, "gas.step")).GetAwaiter().GetResult();
 		document.ExportGasPackageAsync(Path.Combine(root, "flow.fggas")).GetAwaiter().GetResult();
 		SwitchTool(BuildTool.CurveEdit);
@@ -436,9 +911,30 @@ internal sealed partial class ManifoldCadApplication
 			!CurrentLength(r).Available || CurrentLength(r).Millimetres != evaluations[r.Id].LengthMillimetres))
 			throw new InvalidOperationException("Reopening lost the G25 outlet or runner totals.");
 		Render(0,0,referenceFixture == null ? "artifacts/runner-lengths.png" : "artifacts/reference-curves.png");
+		if (viewport.Routes.Length!=4) throw new InvalidOperationException("Lost clearance paths.");
+		foreach (var member in project.Runners)
+		{
+			var bound=project.GetEndpointConstraint(member).Value.TerminalBezierNodeId;
+			var s=new CurveEditSession(member,evaluations[member.Id],bound,bound,project.CurveSettings);
+			if(s.Move(s.Current,s.Index,RunnerPathPointKind.End,default)) throw new InvalidOperationException("Unlocked collector.");
+		}
 		if (viewport.FreeEndCount != 0 || viewport.CurveCount != 4)
 			throw new InvalidOperationException("Bound runners must have curves without extension markers.");
 		SwitchTool(BuildTool.Select);
 		Console.WriteLine("BUILDER_OK ports=4 runners=4 collector=1");
+	}
+}
+
+internal sealed partial class CadUi
+{
+	internal void EnterDimensionFixture(int index,string value)
+	{
+		var field=curveFields[index].Field;
+		if (field.Disabled || field.ReadOnly || !field.Visible)
+			throw new InvalidOperationException("The pipe dimension is not editable.");
+		ui.FocusControl(field);
+		UpdateCurveFocus(false);
+		field.Text=value;
+		UpdateCurveFocus(true);
 	}
 }

@@ -25,6 +25,7 @@ internal static class CompactCollectorMesh
 		var areas = new double[Steps + 1];
 		var layer = new CadPoint3[count];
 		var radii = new double[count];
+		var projectedScale = new double[count];
 		var previous = new Sample[Sides];
 		var current = new Sample[Sides];
 		int first = indices.Count;
@@ -69,10 +70,22 @@ internal static class CompactCollectorMesh
 		}
 
 		CadPoint3 Unit(double angle) => new(0, Math.Cos(angle), Math.Sin(angle));
-		void Rim(CadPoint3 center, double inner, double outer, bool entrance)
+		double angle = CompactCollector.EntryDegrees(system)*Math.PI/180;
+		double runIn = length-tail;
+		double offset = runIn*Math.Tan(angle);
+		CadPoint3 Tilt(CadPoint3 u, CadPoint3 radial, double sin, double cos) =>
+			u + (axis*sin + radial*(cos-1))*CadPoint3.Dot(u,radial);
+		void Rim(CadPoint3 center, double inner, double outer, int slot = -1)
 		{
-			var normal = entrance ? -axis : axis;
-			Sample At(int i, double r) => new(center + r*Unit(Math.Tau*i/Sides),normal,1);
+			bool entrance = slot >= 0;
+			var normal = entrance ? -system.Inlets[slot].LocalFrame.Tangent : axis;
+			var (sin,cos) = Math.SinCos(angle);
+			Sample At(int i, double r)
+			{
+				var u = Unit(Math.Tau*i/Sides);
+				if (entrance) u = Tilt(u,directions[slot],sin,cos);
+				return new(center + r*u,normal,1);
+			}
 			for (int i = 0; i < Sides; ++i)
 				Patch(At(i,outer),At(i+1,outer),At(i+1,inner),At(i,inner),entrance);
 		}
@@ -80,7 +93,7 @@ internal static class CompactCollectorMesh
 		for (int i = 0; i < count; ++i)
 		{
 			var inlet = system.Inlets[i];
-			Rim(inlet.LocalFrame.Origin, bores[i], inlet.BranchOuterRadiusMillimetres, true);
+			Rim(inlet.LocalFrame.Origin, bores[i], inlet.BranchOuterRadiusMillimetres, i);
 			for (int skin = 0; skin < 2; ++skin)
 			{
 				bool inner = skin == 1;
@@ -90,23 +103,39 @@ internal static class CompactCollectorMesh
 				{
 					double t = (double)k/Steps, blend = t*t*(3-2*t);
 					double handle = -3*t*t*(1-t)*handleScale;
+					double db = 6*t*(1-t), dh = 3*t*(3*t-2)*handleScale;
+					var radial = directions[i];
+					var motion = axis*runIn + (radial*ring-centers[i])*db
+						+ radial*(centerHandle*dh-offset*(1-t)*(1-3*t));
+					// Follow the native cubic interpolation of corresponding rim points.
+					// The tilted circle contributes only its original radius as it fades.
+					var rimDelta = (inlet.LocalFrame.Normal-radial)*startRadius;
 					for (int j = 0; j < count; j++)
 					{
-						layer[j] = centers[j]*(1-blend) + directions[j]*(ring*blend + centerHandle*handle);
+						layer[j] = centers[j]*(1-blend) + directions[j]*(ring*blend + centerHandle*handle - offset*t*(1-t)*(1-t));
 						double start = inner ? bores[j] : system.Inlets[j].BranchOuterRadiusMillimetres;
 						radii[j] = start + (endRadius-start)*blend + radiusHandle*handle;
+						double projected = radii[j] - start*(1-blend)*(1-system.Inlets[j].LocalFrame.Tangent.X);
+						projectedScale[j] = radii[j]/projected;
 					}
 					for (int s = 0; s < Sides; ++s)
 					{
 						var u = Unit(Math.Tau*s/Sides);
-						var p = layer[i] + u*radii[i];
+						var du = CadPoint3.Cross(axis,u);
+						var delta = rimDelta*CadPoint3.Dot(u,radial);
+						var p = layer[i] + u*radii[i] + delta*(1-blend);
 						double clearance = double.MaxValue;
 						for (int j = 0; j < count; j++)
-							if (j != i) clearance = Math.Min(clearance, (p-layer[j]).Length - radii[j]);
-						double slope = ((CadPoint3.Dot(u,directions[i]*ring-centers[i]) + endRadius-startRadius)
-							* 6*t*(1-t) + (CadPoint3.Dot(u,directions[i])*centerHandle+radiusHandle)
-							* 3*t*(3*t-2)*handleScale)/(length-tail);
-						var normal = (u-axis*slope).Normalized();
+						{
+							if (j == i) continue;
+							// Clip against the projected ellipse of the adjacent lobe.
+							var v = (p-layer[j]) with { X = 0 };
+							v += directions[j]*(CadPoint3.Dot(v,directions[j])*(projectedScale[j]-1));
+							clearance = Math.Min(clearance, v.Length - radii[j]);
+						}
+						var dt = motion + u*((endRadius-startRadius)*db + radiusHandle*dh) - delta*db;
+						var around = du*radii[i] + rimDelta*(CadPoint3.Dot(du,radial)*(1-blend));
+						var normal = CadPoint3.Cross(around,dt).Normalized();
 						current[s] = new(p + axis*(t*(length-tail)-length), inner ? -normal : normal, clearance);
 					}
 					for (int s = 0; s < Sides; ++s)
@@ -120,7 +149,9 @@ internal static class CompactCollectorMesh
 						double fraction = a.Clearance >= 0 && b.Clearance >= 0 ? 1 :
 							a.Clearance < 0 && b.Clearance < 0 ? 0 :
 							Math.Max(a.Clearance,b.Clearance)/Math.Abs(a.Clearance-b.Clearance);
-						areas[k] += CadPoint3.Cross(a.Point,b.Point).X * fraction/2;
+						double rise = rimDelta.X*(1-blend);
+						double slope = rise*projectedScale[i]/radii[i];
+						areas[k] += CadPoint3.Cross(a.Point,b.Point).X * fraction/2 * Math.Sqrt(1+slope*slope);
 					}
 					(previous,current) = (current,previous);
 				}
@@ -234,7 +265,7 @@ internal static class CompactCollectorMesh
 			for (int s = 0; s < Sides; ++s)
 				Patch(At(s,false),At(s+1,false),At(s+1,true),At(s,true),skin == 1);
 		}
-		Rim(CadPoint3.Zero,outlet,outlet+wall,false);
+		Rim(CadPoint3.Zero,outlet,outlet+wall);
 		Face(new(CadGeometrySourceKind.CollectorOutlet,system.Id,"outlet"));
 		// In the radial loft the area is quadratic in the axial fraction.
 		// Both ends have equal area, so its minimum is at the midpoint.

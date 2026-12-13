@@ -1,4 +1,5 @@
 #include "FishGfxCadKernel.h"
+#include "../src/RunnerSewingTolerance.h"
 
 #include <cmath>
 #include <cstring>
@@ -127,10 +128,27 @@ int main()
 		std::cout << "[native-test] " << name << std::endl;
 	};
 	checkpoint("startup");
-	require(fgcad_api_version() == 14, "ABI version mismatch");
+	using fgcad_detail::runner_sewing_tolerance;
+	const auto close_join = runner_sewing_tolerance(0.004886, 246.168465, 2.0, 1e-7);
+	require(close_join.valid && close_join.bounded && close_join.value >= 0.004886
+		&& std::abs(close_join.value - 0.0049233693) < 1e-12,
+		"Port 1 must keep the source tolerance within the local ceiling");
+	const auto normal_join = runner_sewing_tolerance(0.001, 246.168465, 2.0, 1e-7);
+	require(normal_join.valid && !normal_join.bounded && normal_join.value == 0.002,
+		"Ordinary sewing must retain its headroom");
+	require(!runner_sewing_tolerance(0.005, 246.168465, 2.0, 1e-7).valid
+		&& !runner_sewing_tolerance(0.004886, 246.168465, 0.08, 1e-7).valid,
+		"Source tolerance above either the scale or wall limit must fail");
+	require(fgcad_api_version() == 16, "ABI version mismatch");
 	fgcad_document* document = nullptr;
 	require(fgcad_document_create(&document) == FGCAD_STATUS_OK, "Document creation failed");
 	require(document != nullptr, "Document handle was null");
+	fgcad_flange_finish finish{};
+	fgcad_point3 center{};
+	require(fgcad_document_finish_flange(document, &center, 1, &finish, nullptr) != FGCAD_STATUS_OK,
+		"An empty assembly must not produce flange fillets");
+	require(fgcad_document_export_finished_step(document, 0, "missing-finish.step") != FGCAD_STATUS_OK,
+		"Never substitute base geometry for missing fillets");
 
 	fgcad_runner_profile profile = circular(42, 2);
 	fgcad_frame bezier_start = frame({ 0, -100, 0 }, { 1, 0, 0 });
@@ -334,6 +352,9 @@ int main()
 			&& runner_metrics.cut_count == 0,
 		"Runner construction used a prohibited Boolean operation"
 	);
+	double common_volume = 0;
+	require(fgcad_document_common_volume(document, "runner-a", "runner-a", &common_volume) == FGCAD_STATUS_OK
+		&& common_volume > 1.0, "Overlapping solids must report positive common volume");
 	checkpoint("straight bend straight runner built");
 	auto original_runner_bounds = runner_bounds(document, "runner-a");
 	fgcad_runner_feature replacement_features[3]{ features[0], features[1], features[2] };
@@ -363,6 +384,10 @@ int main()
 	require(
 		std::abs(restored_runner_bounds.second.y - original_runner_bounds.second.y) < 1.0e-6,
 		"Aborting a runner publication did not restore the previous valid solid");
+	require(fgcad_document_build_runner(document, "runner-a", "Runner A", features, 3) == FGCAD_STATUS_OK
+		&& fgcad_document_get_build_metrics(document, "runner-a", &runner_metrics) == FGCAD_STATUS_OK
+		&& (runner_metrics.cache_flags & FGCAD_CACHE_RUNNER_SOLID) != 0,
+		"Aborting a runner publication evicted the last committed solid");
 	fgcad_runner_profile larger_profile = circular(55, 2.5);
 	fgcad_runner_feature transitioned[4]{};
 	transitioned[0] = loft(

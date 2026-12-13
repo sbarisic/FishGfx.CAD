@@ -7,6 +7,45 @@ namespace FishGfx.ManifoldCad.Tests;
 public sealed class ExactBuildLifecycleTests
 {
 	[Fact]
+	public void CollectorPublicationRequiresEveryMemberAndSuccessfulNativeCommit()
+	{
+		var member = new CadExactBuildState();
+		var system = new CadExactBuildState();
+		var group = new[] { (member, 2L, "member"), (system, 7L, "system") };
+		foreach (var (state, revision, hash) in group)
+		{
+			state.Request(revision, hash);
+			Assert.True(state.TryBegin(revision, hash));
+		}
+		Assert.Throws<IOException>(() => CadExactBuildState.TryPublishGroup(group, () => throw new IOException()));
+		Assert.False(system.IsCurrent);
+		Assert.False(member.IsCurrent);
+		member.MarkStale(3);
+		Assert.False(CadExactBuildState.TryPublishGroup(group, () => Assert.Fail("Superseded commit")));
+		Assert.False(system.IsCurrent);
+		member.Request(2, "member");
+		Assert.True(member.TryBegin(2, "member"));
+		int commits = 0;
+		Assert.True(CadExactBuildState.TryPublishGroup(group, () => commits++));
+		Assert.Equal(1, commits);
+		Assert.True(system.IsCurrent && member.IsCurrent);
+	}
+
+	[Fact]
+	public void GasManifestMustMatchCurrentComponentsAndEveryOpening()
+	{
+		var (project, _, runner) = RunnerGraphTests.CreateProject();
+		string PathJson(Guid id, string role) => $$"""
+			{"paths":[{"id":"{{id}}","kind":"runner","openings":[
+				{"role":"inlet","componentId":"{{id}}"},{"role":"{{role}}","componentId":"{{id}}"}]}]}
+			""";
+		HeadlessCfdExport.ValidatePaths(project, PathJson(runner.Id, "outlet"));
+		Assert.Throws<InvalidDataException>(() => HeadlessCfdExport.ValidatePaths(project, PathJson(Guid.NewGuid(), "outlet")));
+		Assert.Throws<InvalidDataException>(() => HeadlessCfdExport.ValidatePaths(project, PathJson(runner.Id, "inlet")));
+		Assert.Throws<InvalidDataException>(() => HeadlessCfdExport.ValidatePaths(project, "{\"paths\":[]}"));
+	}
+
+	[Fact]
 	public void SupersededBuildCannotReplacePublishedExactState()
 	{
 		CadExactBuildState state = new();

@@ -11,6 +11,8 @@ add_library(FishGfx.CadKernel.Native SHARED
     src/CadKernel.Curves.inl
     src/CadKernel.Documents.inl
     src/CadKernel.EvaluationApi.inl
+    src/CadKernel.Fillets.inl
+    src/CadKernel.FinishApi.inl
     src/CadKernel.Metrics.inl
     src/CadKernel.Persistence.inl
     src/CadKernel.Runners.inl
@@ -40,6 +42,7 @@ target_link_libraries(FishGfx.CadKernel.Native PRIVATE
 	TKBool
     TKPrim
     TKShHealing
+    TKFillet
     TKOffset
     TKMesh
     TKCDF

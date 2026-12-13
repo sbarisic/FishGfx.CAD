@@ -14,6 +14,8 @@ internal sealed partial class ManifoldCadApplication
 
 	private ExactProjectSnapshot CaptureExactProjectSnapshot()
 	{
+		foreach (var system in project.CollectorSystems)
+			ExactGeneration.ResolveProfiles(project, system);
 		return new ExactProjectSnapshot(
 			Interlocked.Read(ref projectEpoch),
 			project.Runners.ToDictionary(
@@ -42,6 +44,7 @@ internal sealed partial class ManifoldCadApplication
 		}
 
 		ExactProjectSnapshot snapshot = CaptureExactProjectSnapshot();
+		ClearFinish();
 		QueueExactBuilds(snapshot, true);
 		ui.SetStatus("Exact rebuild requested; edits continue to use the fast preview path.");
 	}
@@ -69,7 +72,12 @@ internal sealed partial class ManifoldCadApplication
 				}
 				ExactArtifactSnapshot expected = snapshot.Collectors[collector.Id];
 				CadExactBuildSnapshot current = collector.ExactBuild.Snapshot;
-				if (force || !IsPublished(current, expected))
+				if (!InFlight(collector.Id, current, expected) && (force || !IsPublished(current, expected)
+					|| collector.Inlets.Any(i =>
+					{
+						var member = project.Runners.Single(r => r.Id == i.Binding.RunnerId);
+						return !IsPublished(member.ExactBuild.Snapshot, snapshot.Runners[member.Id]);
+					})))
 				{
 					QueueCollectorRegeneration(collector, true);
 				}
@@ -77,7 +85,8 @@ internal sealed partial class ManifoldCadApplication
 			}
 
 			ExactArtifactSnapshot runnerExpected = snapshot.Runners[runner.Id];
-			if (force || !IsPublished(runner.ExactBuild.Snapshot, runnerExpected))
+			var runnerState = runner.ExactBuild.Snapshot;
+			if (!InFlight(runner.Id, runnerState, runnerExpected) && (force || !IsPublished(runnerState, runnerExpected)))
 			{
 				QueueRunnerRegeneration(runner, true);
 			}
@@ -105,6 +114,12 @@ internal sealed partial class ManifoldCadApplication
 				|| !IsPublished(runner.ExactBuild.Snapshot, expected))
 			{
 				string detail = runnerBuildErrors.GetValueOrDefault(runner.Id);
+				// A failed collector transaction invalidates every member. The first
+				// member in project order may not be the one that failed to build.
+				var group=project.CollectorSystems.FirstOrDefault(c=>c.Diagnostic==detail &&
+					c.Inlets.Any(i=>i.Binding?.RunnerId==runner.Id));
+				if (group!=null && !string.IsNullOrWhiteSpace(detail))
+					throw new InvalidOperationException($"{group.Name} failed. {detail}");
 				throw new InvalidOperationException(string.IsNullOrWhiteSpace(detail)
 					? $"Runner '{runner.Name}' does not have current exact geometry."
 					: $"{runner.Name}: {detail}");
@@ -128,6 +143,14 @@ internal sealed partial class ManifoldCadApplication
 			}
 		}
 	}
+
+	private bool InFlight(Guid id, CadExactBuildSnapshot current, ExactArtifactSnapshot expected)
+		=> latestRequests.TryGetValue(id, out var request) && request.ExactBuild
+			&& request.ProjectEpoch == Interlocked.Read(ref projectEpoch)
+			&& request.Revision == expected.Revision && request.DependencyHash == expected.DependencyHash
+			&& (current.Status is CadExactBuildStatus.Requested or CadExactBuildStatus.Building)
+			&& current.RequestedRevision == expected.Revision
+			&& current.ExpectedDependencyHash == expected.DependencyHash;
 
 	private static bool IsPublished(
 		CadExactBuildSnapshot current,

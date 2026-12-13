@@ -86,7 +86,7 @@ internal sealed partial class CadViewport
 	{
 		bezierDraft ??= BezierDraftState.Create(overlay);
 		var point = bezierDraft.Start + bezierDraft.EntryFrame.Tangent * (35 + offset);
-		bezierDraft.MoveWorldPoint(RunnerPathPointKind.Control1, point);
+		MoveHandle(RunnerPathPointKind.Control1, point);
 		BezierDraftPreviewChanged?.Invoke(bezierDraft, RunnerPathPointKind.Control1);
 	}
 
@@ -99,6 +99,9 @@ internal sealed partial class CadViewport
 	{
 		if (tubeCount == tubes.Count) tubes.Add(new(graphics));
 		var tube = tubes[tubeCount++];
+		tube.Tint = null;
+		tube.Opacity = 170;
+		tube.Highlight = false;
 		tube.Begin();
 		return tube;
 	}
@@ -118,13 +121,13 @@ internal sealed partial class CadViewport
 		if (Builder.Tool == BuildTool.CurveEdit) DrawCurvePaths();
 		var cyan = new Color(65,207,230);
 		var amber = new Color(255,182,60);
-		if (Builder.Tool == BuildTool.Runner)
+		if (Builder.Tool == BuildTool.Runner || Builder.Routing is { Layout: null })
 		{
 			foreach (var p in ports)
 			{
 				if (p.Occupied || (p.Small && !Builder.AllPorts) || !FacesCamera(p)) continue;
 				if (Builder.Draft?.Mate.Topology == p.Descriptor.Topology) continue;
-				bool hot = Builder.Hover == p;
+				bool hot = Builder.Hover == p || Builder.Routing?.Drafts.Any(d => d.Mate.Topology == p.Descriptor.Topology) == true;
 				var offset = p.Axis.ToVector3() * Math.Max(0.5f, distance * 0.002f);
 				for (int i = 0; i < p.Lines.Length; i += 2)
 					Line(p.Lines[i]+offset, p.Lines[i+1]+offset, hot ? amber : cyan);
@@ -161,6 +164,15 @@ internal sealed partial class CadViewport
 				pass.DrawPoint(new Vertex3(end.Value.ToVector3(), Builder.Selected.Contains(end.Key)
 					? new Color(88,230,149) : cyan), 17);
 		}
+		if (Builder.Routing is { ShowGap:true, Answer: { } answer } && double.IsFinite(answer.Clearance.Gap))
+		{
+			var a = answer.Clearance.A.ToVector3();
+			var b = answer.Clearance.B.ToVector3();
+			using var gapState = pass.PushState(pass.State with { DepthTestEnabled = false, DepthWriteEnabled = false });
+			pass.DrawPoint(new Vertex3(a,amber),9);
+			pass.DrawPoint(new Vertex3(b,cyan),7);
+			pass.DrawLine(new Vertex3(a,amber),new Vertex3(b,cyan),2);
+		}
 		if (guideCount > 0)
 		{
 			guides ??= graphics.CreateMesh3D(BufferUsage.Dynamic);
@@ -174,7 +186,7 @@ internal sealed partial class CadViewport
 			using (pass.PushModel(compactPose)) pass.DrawMesh(compactMesh);
 		}
 		if (tubeCount == 0) return;
-		using var state = pass.PushState(pass.State with { DepthWriteEnabled = compactVisible, BlendEnabled = !compactVisible });
+		using var state = pass.PushState(pass.State with { DepthWriteEnabled = compactVisible && Builder.Routing == null, BlendEnabled = !compactVisible || Builder.Routing != null });
 		for (int i = 0; i < tubeCount; i++) tubes[i].Draw(pass);
 	}
 }

@@ -6,7 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
-    <CadNativeRuntimeDir>$(MSBuildThisFileDirectory)..\FishGfx.CadKernel.Native\out\build\windows-x64\$(Configuration)</CadNativeRuntimeDir>
+    <!-- Keep the managed debugger but use optimized OCCT for interactive builds. -->
+    <CadNativeConfiguration Condition="'$(CadNativeConfiguration)' == ''">Release</CadNativeConfiguration>
+    <CadNativeRuntimeDir>$(MSBuildThisFileDirectory)..\FishGfx.CadKernel.Native\out\build\windows-x64\$(CadNativeConfiguration)</CadNativeRuntimeDir>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />
